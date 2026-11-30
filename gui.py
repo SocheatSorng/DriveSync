@@ -651,8 +651,8 @@ class MainWindow:
         self.interval_menu.set(current or values[0])
         self.interval_menu.pack(side="left")
         ctk.CTkLabel(sync, text="Two-way folders compare file sizes and times on this PC (a few seconds, no "
-                                "internet) and check every file on both sides once a day. Sync now checks "
-                                "every file right away.", font=font(12), text_color=MUTED, anchor="w",
+                                "internet). Sync now checks every file right away.", font=font(12),
+                     text_color=MUTED, anchor="w",
                      justify="left", wraplength=560).pack(anchor="w", padx=16, pady=(4, 0))
         self.notify_var = tk.BooleanVar(value=bool(cfg.get("notify_on_changes")))
         ctk.CTkSwitch(sync, text="Show a notification when files are uploaded", variable=self.notify_var,

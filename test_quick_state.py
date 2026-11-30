@@ -111,14 +111,37 @@ class QuickStateTests(unittest.TestCase):
         app._synced(self.key, plan, {"scope": "quick"}, time.time())
         self.assertEqual(self.plan(app)["ids"], set())
 
-    def test_full_check_once_a_day_and_on_sync_now(self):
-        app = self.app()
+    def checked_days_ago(self, app, days):
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time() - 25 * 3600)
-        self.assertIsNone(self.plan(app))                    # a day old: check everything
-        app._synced(self.key, None, {"scope": "full"}, time.time())
-        self.assertIsNotNone(self.plan(app))
+        app._synced(self.key, None, {"scope": "full"}, time.time() - days * 86400)
+
+    def test_every_file_weekly_by_default_and_on_sync_now(self):
+        app = self.app()
+        self.checked_days_ago(app, 2)
+        self.assertIsNotNone(self.plan(app))                 # 2 days: only what changed
         self.assertIsNone(self.plan(app, full=True))         # "Sync now"
+        self.checked_days_ago(app, 8)
+        self.assertIsNone(self.plan(app))                    # over a week: every file
+
+    def test_every_file_daily_when_chosen(self):
+        app = self.app()
+        app.load_config = lambda: {"folders": [FOLDER], "full_check_days": 1}
+        self.checked_days_ago(app, 1.1)
+        self.assertIsNone(self.plan(app))
+
+    def test_every_file_never_when_chosen(self):
+        app = self.app()
+        app.load_config = lambda: {"folders": [FOLDER], "full_check_days": 0}
+        self.checked_days_ago(app, 365)
+        self.assertIsNotNone(self.plan(app))                 # only what changed, however long ago
+        self.assertIsNone(self.plan(app, full=True))         # "Sync now" still checks every file
+
+    def test_never_still_checks_every_file_when_it_must(self):
+        """Never fully checked yet: every file, whatever the setting."""
+        app = self.app()
+        app.load_config = lambda: {"folders": [FOLDER], "full_check_days": 0}
+        app._poll_drive()
+        self.assertIsNone(self.plan(app))
 
     def test_lost_place_in_change_list_means_full_check(self):
         app = self.app()

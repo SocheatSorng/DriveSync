@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 import gdocs
+from progress import StepAside, unfinish
 
 # Full Drive access: needed to browse and sync into folders you created yourself (and shared
 # folders / shared drives). Tokens granted with an older, narrower scope must sign in again.
@@ -496,6 +497,9 @@ class Syncer(StorageFullMixin):
         self.new_files: list = []     # (path, rel, st, parent_id)
         self.to_trash: list = []      # (Drive item, rel)
         self._by_size: dict[int, list[str]] | None = None
+        self.should_yield = None          # True = end this full check early (see run)
+        self.skip_dirs: set[str] = set()  # folders finished before the check stepped aside
+        self.done_dirs: set[str] = set()  # folders this check has finished
 
     # -- helpers ---------------------------------------------------------- #
     def _excluded(self, name: str, rel: str) -> bool:
@@ -545,16 +549,36 @@ class Syncer(StorageFullMixin):
         self._emit("error", rel or ".", f"{what}: {e}")
 
     # -- main ------------------------------------------------------------- #
-    def run(self) -> dict:
+    def run(self, *, resume=None, should_yield=None) -> dict:
+        """Look at every file. should_yield() is asked between files; True ends the check early
+        (stats "partial", with "done_dirs": the folders it finished) so waiting changes can sync
+        first. resume: those folders, to carry on without looking at them again."""
         start = time.monotonic()
+        self.should_yield = should_yield
+        self.skip_dirs = set(resume or ())
+        self.done_dirs = set(self.skip_dirs)
+        stepped_aside = False
         try:
-            self._sync_dir(self.local_root, self.remote_root_id, "")
-            self._settle_moves()
+            try:
+                self._sync_dir(self.local_root, self.remote_root_id, "")
+            except StepAside:
+                stepped_aside = True
+                # New files (maybe moves) and what's to be trashed wait for the end: their folders
+                # are looked at again when the check carries on.
+                unfinish(self.done_dirs, [x[1] for x in self.new_files] + [x[1] for x in self.to_trash],
+                         sep=os.sep)
+                self.new_files, self.to_trash = [], []
+            if not stepped_aside:
+                self._settle_moves()
         finally:
             if self.state_path and not self.dry_run:
+                # Only part looked at: keep the checksums of the rest (a full run drops the gone ones).
+                cache = {**self.cache, **self.new_cache} if stepped_aside or self.skip_dirs else self.new_cache
                 self.state_path.parent.mkdir(parents=True, exist_ok=True)
-                self.state_path.write_text(json.dumps(self.new_cache), encoding="utf-8")
+                self.state_path.write_text(json.dumps(cache), encoding="utf-8")
         s = self.stats
+        if stepped_aside:
+            s["partial"], s["done_dirs"] = True, set(self.done_dirs)
         log.info("Done in %.1fs: %d uploaded, %d updated, %d unchanged, %d folders created, "
                  "%d trashed, %d skipped, %d errors", time.monotonic() - start,
                  s["uploaded"], s["updated"], s["unchanged"], s["folders"], s["trashed"],
@@ -562,6 +586,8 @@ class Syncer(StorageFullMixin):
         return s
 
     def _sync_dir(self, local_dir: Path, remote_id: str | None, rel_dir: str) -> None:
+        if rel_dir in self.skip_dirs:
+            return  # finished before this full check stepped aside
         try:
             remote_items = self.drive.list_children(remote_id)
             entries = sorted(os.scandir(local_dir), key=lambda e: e.name.lower())
@@ -575,6 +601,8 @@ class Syncer(StorageFullMixin):
 
         kept_ids: set[str] = set()
         for entry in entries:
+            if self.should_yield and self.should_yield():
+                raise StepAside()  # before this folder's trash step: it's looked at again later
             rel = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
             if self._excluded(entry.name, rel):
                 continue
@@ -629,6 +657,7 @@ class Syncer(StorageFullMixin):
                     self._emit("trashed", rel)
                 except Exception as e:  # noqa: BLE001
                     self._fail(rel, "Couldn't move to Drive trash", e)
+        self.done_dirs.add(rel_dir)
 
     def _upload_new(self, path: Path, rel: str, st: os.stat_result, parent_id: str | None) -> None:
         self._act(f"Upload         {rel}", self._xfer, "upload", rel, st.st_size, self.drive.upload, path,
@@ -754,14 +783,18 @@ def resolve_remote_root(drive: Drive, path: str, create: bool) -> str | None:
 def sync_folder(drive: Drive, local_folder: str, *, drive_folder: str | None = None,
                 drive_folder_id: str | None = None, delete: bool = False,
                 excludes: list[str] | None = None, dry_run: bool = False, on_event=None,
-                mode: str = "upload", progress=None, quick: dict | None = None) -> dict:
+                mode: str = "upload", progress=None, quick: dict | None = None,
+                resume=None, should_yield=None) -> dict:
     """Run one sync of local_folder. Returns stats (plus 'remote_id' and 'scope').
 
     mode: "upload" (PC -> Drive backup) or "two_way" (changes go both ways).
     quick (two-way only): check only what changed - {"paths": changed paths on this PC,
         "ids": changed Drive ids, "scan": also compare every file's size/time with the last sync}.
         Falls back to checking everything when the folder has no usable sync state yet.
-    scope in the result: "quick" or "full" (what actually ran).
+    should_yield / resume (a check of every file only): asked between files, True ends the check
+        early so waiting changes sync first - scope "partial", with "done_dirs"; pass those back
+        as resume to carry on from there.
+    scope in the result: "quick", "full" or "partial" (what actually ran).
     """
     local_root = Path(local_folder).expanduser().resolve()
     if not local_root.is_dir():
@@ -792,12 +825,13 @@ def sync_folder(drive: Drive, local_folder: str, *, drive_folder: str | None = N
                                   on_event=on_event, progress=progress)
             targets = syncer.targets_for(quick.get("paths", ()), quick.get("ids", ()),
                                          scan=bool(quick.get("scan"))) if quick else None
-            stats = syncer.run(targets)
-            stats["scope"] = "full" if targets is None else "quick"
+            stats = syncer.run(targets, resume=resume, should_yield=should_yield)
+            stats["scope"] = "partial" if stats.get("partial") else "full" if targets is None else "quick"
         else:
             stats = Syncer(drive, local_root, remote_root, excludes=excludes, delete=delete,
-                           dry_run=dry_run, state_path=state, on_event=on_event, progress=progress).run()
-            stats["scope"] = "full"
+                           dry_run=dry_run, state_path=state, on_event=on_event,
+                           progress=progress).run(resume=resume, should_yield=should_yield)
+            stats["scope"] = "partial" if stats.get("partial") else "full"
     finally:
         if hasattr(drive, "on_transfer"):
             drive.on_transfer = None

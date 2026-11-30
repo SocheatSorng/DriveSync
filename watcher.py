@@ -167,6 +167,12 @@ class ChangeTracker:
                 del self.due[k]
             return ready
 
+    def settled(self) -> set[Hashable]:
+        """Folders whose wait is over, left in the pending set (see take_settled)."""
+        now = self.clock()
+        with self.lock:
+            return {k for k, t in self.due.items() if now >= t}
+
     def next_due(self) -> float | None:
         """Clock time when the next pending folder may be synced, or None."""
         with self.lock:

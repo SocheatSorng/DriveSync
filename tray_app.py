@@ -55,11 +55,13 @@ POWERSHELL = WINDIR / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.ex
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 DRIVE_SETTLE_SECONDS = 1.0  # Drive-side changes: short wait (a few files often change together)
 SYNC_STATE_PATH = APP_DIR / "sync_state.json"  # where Drive's change list was read up to, etc.
-FULL_CHECK_HOURS = 24       # two-way folders: check every file on both sides this often (safety net)
+FULL_CHECK_DAYS = 7         # two-way folders: check every file on both sides this often (safety net;
+                            # a setting - 0 = never, except when a folder has to be, see _quick_plan)
 MAX_PENDING_IDS = 20_000    # more Drive changes than this waiting: just check everything
 
 DEFAULT_CONFIG = {
     "interval_minutes": 15,
+    "full_check_days": FULL_CHECK_DAYS,
     "startup_delay_seconds": 30,
     "watch_changes": True,   # sync a folder seconds after something in it changes
     "drive_poll_seconds": 10,  # two-way: how often to ask Google "anything new?" (one small request)
@@ -73,6 +75,7 @@ DEFAULT_CONFIG = {
 }
 log = logging.getLogger("drive_sync")
 METERED_STATUS = "Waiting - metered connection"
+CHECK_WAITS_STATUS = "Checking all files…"   # after syncing changes, before the check carries on
 FULL_RETRY_SECONDS = 30 * 60   # a full Drive / disk is tried again this often (or on "Sync now")
 QUOTA_MAX_AGE = 10 * 60        # how long an account's storage numbers are reused
 NEARLY_FULL = 0.9              # warn once an account's Drive is this full
@@ -216,6 +219,11 @@ class App:
         self.signin_cancelled = False               # Cancel was pressed: no error message
         self.force_full = False                     # "Sync now" pressed
         self.resume_full = False                    # a full check was paused part-way: finish it on resume
+        # A full check that stepped aside so changes made meanwhile sync first (see _yield_check):
+        # {"remaining": folder keys still to check, "done": key -> its finished folders,
+        #  "full": every file was asked for ("Sync now"), "trigger": what started it}
+        self.full_round: dict | None = None
+        self.next_poll = 0.0                        # when to ask Google next what changed on Drive
         self.storage_full: dict[str, set[str]] = {}  # last sync: "drive" -> accounts, "pc" -> folders
         self._full_notified: frozenset = frozenset()  # what the last "storage full" notification said
         self.quota: dict[str, dict] = {}            # account -> {"limit", "usage", "at"} (Drive storage)
@@ -393,13 +401,13 @@ class App:
         """A check at start and on the timer (safety net); changed folders sync within seconds.
 
         Two-way folders only look at what changed: Drive's change list (saved across restarts) plus a
-        quick size/time comparison on this PC. Every file is checked once a day and on "Sync now"."""
+        quick size/time comparison on this PC. Every file is checked weekly (a setting) and on "Sync now"."""
         delay = self.cfg.get("startup_delay_seconds", 30) if self.start_hidden else 1
         self.set_state("idle", "Starting…", "Waiting for the network" if self.start_hidden else "")
         self.wake.wait(delay)
         self.wake.clear()
         next_full = time.monotonic()  # check right away
-        next_poll = time.monotonic()  # first poll: what changed on Drive while the app was off
+        self.next_poll = time.monotonic()  # first poll: what changed on Drive while the app was off
         first = True
         while not self.stopping.is_set():
             if self.paused and self.pause_until and time.time() >= self.pause_until:
@@ -407,20 +415,19 @@ class App:
                 self.wake.clear()
             self._check_metered()
             held = self.paused or self.metered_held
-            if not held and time.monotonic() >= next_poll:
-                try:
-                    self._poll_drive()  # marks two-way folders whose Drive account has new changes
-                except Exception:  # noqa: BLE001 - keep the worker alive; it's tried again next time
-                    log.exception("Checking Google Drive for changes failed")
-                next_poll = time.monotonic() + self._poll_interval()
+            if not held and time.monotonic() >= self.next_poll:
+                self._poll_now()
             if not held:
-                if self.force_full or self.resume_full or time.monotonic() >= next_full:
+                if self._next_round(time.monotonic(), next_full) == "full":
                     manual = self.force_full
+                    if manual:
+                        self.full_round = None   # "Sync now" starts a new check of every folder
                     trigger = "manual" if manual else "startup" if first else "scheduled"
                     self.force_full, self.resume_full, first = False, False, False
                     ok = self.sync_all(trigger=trigger, full=manual, scan=True)
-                    next_full = time.monotonic() + (self._interval() if ok else
-                                                    min(self._interval(), self._retry_delay()))
+                    if self.full_round is None:  # finished (not stepped aside for changes)
+                        next_full = time.monotonic() + (self._interval() if ok else
+                                                        min(self._interval(), self._retry_delay()))
                 else:
                     changed = self.changes.take_settled()
                     trigger = "drive" if changed and changed <= self.drive_marked else "changes"
@@ -428,7 +435,9 @@ class App:
                     if changed and not self.sync_all(only=changed, trigger=trigger):
                         next_full = min(next_full, time.monotonic() + self._retry_delay())
             # Sleep until the timer, the next settled change, or a wake-up (change / Sync now / quit).
-            due = [next_full, next_poll] if not held else []
+            due = [next_full, self.next_poll] if not held else []
+            if not held and self.full_round is not None:
+                due.append(time.monotonic())   # carry on the full check that stepped aside
             if self.paused and self.pause_until:
                 due.append(time.monotonic() + (self.pause_until - time.time()))
             if self.metered_held:
@@ -438,6 +447,39 @@ class App:
             timeout = max(0.5, min(due) - time.monotonic()) if due else None
             self.wake.wait(timeout)
             self.wake.clear()
+
+    def _poll_now(self) -> None:
+        try:
+            self._poll_drive()  # marks two-way folders whose Drive account has new changes
+        except Exception:  # noqa: BLE001 - keep the worker alive; it's tried again next time
+            log.exception("Checking Google Drive for changes failed")
+        self.next_poll = time.monotonic() + self._poll_interval()
+
+    def _next_round(self, now: float, next_full: float) -> str:
+        """What the worker runs next: "full" (every folder, the timer's check - or carrying on one
+        that stepped aside) or "changes" (folders whose changes have settled)."""
+        if self.force_full or self.resume_full:
+            return "full"
+        if self.full_round is not None:
+            settle = self.changes.next_due()
+            return "changes" if settle is not None and settle <= now else "full"
+        return "full" if now >= next_full else "changes"
+
+    def _yield_check(self, current, one_way: bool):
+        """should_yield for a full check of folder `current`: True once a change made meanwhile has
+        settled, so it syncs within seconds instead of after every file of every folder is checked.
+        Drive is asked for its changes on the usual schedule while the check runs. A change to the
+        upload-only folder being checked doesn't count: its change sync looks at every file anyway."""
+        def should_yield() -> bool:
+            if self.paused or self.stopping.is_set():
+                return False                    # Pause / quit are handled by Paused
+            if time.monotonic() >= self.next_poll:
+                self._poll_now()
+            ready = self.changes.settled()
+            if one_way:
+                ready.discard(current)
+            return bool(ready)
+        return should_yield
 
     def _update_quota(self, email: str, drive) -> None:
         """Refresh the account's Drive storage numbers (every few minutes), warn once when it's nearly
@@ -648,13 +690,23 @@ class App:
         """What a quick sync of this folder should look at, or None to check every file."""
         k = self._state_key(key)
         last_full = self.sync_state["last_full"].get(k)
+        every = self._full_check_seconds()
         if (full or f.get("mode", "two_way") != "two_way" or not last_full or email not in self.change_tokens
-                or time.time() - last_full > FULL_CHECK_HOURS * 3600):
+                or (every is not None and time.time() - last_full > every)):
             return None
         paths = self.changes.take_paths(key)
         if paths is None:              # too many changes on this PC to list
             return None
         return {"paths": paths, "ids": set(self.sync_state["pending"].get(k, ())), "scan": scan}
+
+    def _full_check_seconds(self) -> float | None:
+        """How often two-way folders check every file on both sides (None: never - only on Sync now,
+        a first sync, or when Google's change list lost its place)."""
+        try:
+            days = float(self.load_config().get("full_check_days", FULL_CHECK_DAYS))
+        except (TypeError, ValueError):
+            days = FULL_CHECK_DAYS
+        return days * 86400 if days > 0 else None
 
     def _poll_interval(self) -> float:
         try:
@@ -846,6 +898,10 @@ class App:
         Two-way folders look only at what changed (see _quick_plan) unless `full`, or their daily
         full check is due. scan: also compare every file's size/time on this PC with the last sync."""
         self.set_state("syncing", "Syncing changes…" if only else "Syncing…")
+        # Carrying on a full check that stepped aside: only the folders it hadn't finished.
+        round_ = None
+        if only is None:
+            round_, self.full_round = self.full_round, None
         if not CREDS_PATH.exists():
             self.set_state("error", "Set up Google access", "Settings → Import credentials.json")
             return False
@@ -866,8 +922,15 @@ class App:
 
         if only is not None:
             folders = [f for f in folders if self.folder_key(f, known) in only]
+        if round_ is not None:
+            folders = [f for f in folders if self.folder_key(f, known) in round_["remaining"]]
+            full, trigger = round_["full"], round_["trigger"]
+        done_dirs: dict = dict(round_["done"]) if round_ else {}
+        yieldable = only is None   # change syncs never step aside (they are what waits)
+        stepped_aside = False
+        left: set = set()          # folders not finished because the check stepped aside
 
-        full: dict[str, set[str]] = {}
+        storage: dict[str, set[str]] = {}
         totals = dict(uploaded=0, updated=0, moved=0, trashed=0, downloaded=0, deleted_local=0, conflicts=0, errors=0)
         # Decide per folder: only what changed, or every file.
         plans = []
@@ -876,27 +939,39 @@ class App:
             email = self.folder_account(f, known)
             plan = self._quick_plan(f, key, email, full, scan)
             if plan is None:
-                self.changes.take_paths(key)   # checking everything covers these
+                if key not in done_dirs:       # (carrying on: a finished part isn't looked at again)
+                    self.changes.take_paths(key)   # checking everything covers these
             elif not (plan["paths"] or plan["ids"] or plan["scan"]):
                 continue                       # nothing changed for this folder
             plans.append((f, key, email, plan))
         if not plans:
-            self.set_state("idle", "Up to date", self.detail)
+            if self.full_round is not None:
+                self.set_state("syncing", CHECK_WAITS_STATUS, "carries on in a moment")
+            else:
+                self.set_state("idle", "Up to date", self.detail)
             return True
         # Count files first so the UI can show a percentage and "file X of Y". A quick sync counts
         # the files of each folder it looks at as it goes.
         prog = Progress(on_change=self._on_progress,
                         should_stop=lambda: self.paused or self.stopping.is_set() or self._metered_hold())
         counts = []
-        for f, _key, _email, plan in plans:
+        for f, key, _email, plan in plans:
+            resumed = done_dirs.get(key)
             try:
-                counts.append((0, 0) if plan else
-                              count_files(f["local"], list(DEFAULT_EXCLUDES) + list(f.get("exclude", []))))
+                if plan or (resumed and f.get("mode", "two_way") == "two_way"):
+                    counts.append((0, 0))   # counted as it goes
+                else:
+                    excludes = list(DEFAULT_EXCLUDES) + list(f.get("exclude", []))
+                    counts.append(count_files(f["local"], excludes, {d.replace(os.sep, "/") for d in resumed})
+                                  if resumed else count_files(f["local"], excludes))
             except OSError:
                 counts.append((0, 0))
         prog.add_total(sum(n for n, _ in counts), sum(b for _, b in counts))
         self.progress = prog
         for (f, key, email, plan), (n_files, n_bytes) in zip(plans, counts, strict=True):
+            if stepped_aside:
+                left.add(key)    # after the waiting changes
+                continue
             if self.stopping.is_set() or self.paused or self._metered_hold():   # not done: keep for later
                 if plan:
                     self.changes.mark(key, paths=plan["paths"])
@@ -921,18 +996,28 @@ class App:
                 self._update_quota(email, drive)
                 try:
                     excludes = list(DEFAULT_EXCLUDES) + list(f.get("exclude", []))
+                    mode = f.get("mode", "two_way")
                     s = sync_folder(drive, f["local"], drive_folder=f.get("drive_folder"),
                                     drive_folder_id=f.get("drive_folder_id"),
                                     delete=bool(f.get("delete")), excludes=excludes,
-                                    mode=f.get("mode", "two_way"), progress=prog, quick=plan,
+                                    mode=mode, progress=prog, quick=plan,
+                                    resume=done_dirs.get(key),
+                                    should_yield=self._yield_check(key, mode != "two_way") if yieldable else None,
                                     on_event=lambda kind, rel, msg, r=run: activity.add_item(r, kind, rel, msg))
                     if s.get("remote_id"):
                         self.remote_ids[(os.path.normcase(f["local"]), email)] = s["remote_id"]
                     for t in totals:
                         totals[t] += s.get(t, 0)
                     for where in s.get("storage_full", ()):
-                        full.setdefault(where, set()).add(email if where == "drive" else f["local"])
+                        storage.setdefault(where, set()).add(email if where == "drive" else f["local"])
                     self._synced(key, plan, s, started_at)
+                    if s.get("scope") == "partial":
+                        stepped_aside = True
+                        left.add(key)
+                        done_dirs[key] = s.get("done_dirs", set())
+                        # Not an Activity item: a "skipped" there reads as a problem, and this is routine.
+                        log.info("Checking every file of %s stopped to sync new changes first - "
+                                 "it carries on in a moment", f["local"])
                 except Paused:
                     # Stopped part-way: what finished is saved; the rest is done when syncing resumes.
                     if plan:
@@ -955,9 +1040,14 @@ class App:
             self._record(run)
         self.progress = None
         self.file_lines, self.menu_file_lines = [], []
+        if stepped_aside:
+            self.full_round = {"remaining": left, "done": {k: v for k, v in done_dirs.items() if k in left},
+                               "full": full, "trigger": trigger}
+            self.set_state("syncing", "Syncing new changes first…", "then carries on checking all files")
+            return True
 
         when = time.strftime("%H:%M")
-        self.storage_full = full
+        self.storage_full = storage
         changes = sum(totals[k] for k in ("uploaded", "updated", "moved", "trashed", "downloaded", "deleted_local",
                                           "conflicts"))
         self.last_check = {"ts": time.time(), "trigger": trigger, "folders": len(folders),
@@ -979,8 +1069,8 @@ class App:
             self.set_state("error", "Sign in again needed", f"{who} - open Settings → Google accounts")
             self.notify(f"Sign in again to keep syncing: {who}")
             return False
-        if full:
-            self._report_full(full, when)
+        if storage:
+            self._report_full(storage, when)
             return False
         self._full_notified = frozenset()
         if totals["errors"]:
@@ -988,6 +1078,11 @@ class App:
                            f"Last sync {when} - see the Activity tab")
             self.notify(f"Sync finished with {totals['errors']} problem(s). Open Drive Sync for details.")
             return False
+        if self.full_round is not None:   # a check of every file stepped aside for these changes
+            self.set_state("syncing", CHECK_WAITS_STATUS,
+                           f"Synced your changes at {when}" + (f" - {summary}" if changes else "")
+                           + " - carries on in a moment")
+            return True
         watching = self.watcher.watched
         live = f" · watching {watching} folder{'s' if watching != 1 else ''} for changes" if watching else ""
         waiting = sum(1 for f in cfg["folders"] if self.is_waiting(f))
@@ -1022,6 +1117,8 @@ class App:
         """Update the saved state after a folder synced: its Drive changes are handled now (unless
         something failed - then they're looked at again), and when it was last fully checked."""
         k = self._state_key(key)
+        if stats.get("scope") == "partial":
+            return    # not finished: its Drive changes and "last checked" wait for the rest
         if stats.get("scope") == "full" and key[1] in self.change_tokens:
             self.sync_state["last_full"][k] = started_at
         if stats.get("errors"):

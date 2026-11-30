@@ -206,6 +206,14 @@ class OptionsSectionTests(unittest.TestCase):
         self.switch(t, "Install updates automatically").click()
         self.assertFalse(app.cfg["auto_update"])
 
+    def test_how_often_every_file_is_checked(self):
+        app, t = self.tab()
+        self.assertEqual(t.full_check_menu.currentText(), "Once a week")     # the default
+        t.full_check_menu.setCurrentText("Never")
+        self.assertEqual(app.cfg["full_check_days"], 0)
+        _app, t = self.tab(full_check_days=1)
+        self.assertEqual(t.full_check_menu.currentText(), "Once a day")
+
     def test_appearance(self):
         app, t = self.tab()
         next(b for b in t.appearance.buttons() if b.text() == "Dark").click()

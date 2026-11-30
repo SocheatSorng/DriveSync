@@ -26,18 +26,37 @@ class Paused(BaseException):
     what was finished is saved, the rest is done when syncing resumes."""
 
 
+class StepAside(BaseException):
+    """Raised inside a full check (between files) when changes made meanwhile are waiting: the check
+    ends early so they sync within seconds, and carries on afterwards from the folders it finished
+    (see the engines' `resume`). A BaseException for the same reason as Paused."""
+
+
+def unfinish(done_dirs: set[str], rels, sep: str = "/") -> None:
+    """Take the folders holding `rels` (and every folder above them) out of `done_dirs`: something in
+    them was left for the end of the check, so a resumed check must look at them again."""
+    for rel in rels:
+        while sep in rel:
+            rel = rel.rsplit(sep, 1)[0]
+            done_dirs.discard(rel)
+        done_dirs.discard("")
+
+
 VERBS = {"upload": "Uploading", "update": "Updating", "download": "Downloading"}
 
 
-def count_files(root: str, excludes: list[str]) -> tuple[int, int]:
-    """(files, total bytes) a sync of `root` will look at (same exclusion rules as the sync engines)."""
+def count_files(root: str, excludes: list[str], skip_dirs=()) -> tuple[int, int]:
+    """(files, total bytes) a sync of `root` will look at (same exclusion rules as the sync engines).
+    skip_dirs: folders ("a/b") a full check finished before it stepped aside - not looked at again."""
     n = size = 0
+    skip_dirs = set(skip_dirs)
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
         rel_dir = "" if rel_dir == "." else rel_dir + "/"
 
         def skip(name, rel_dir=rel_dir):
-            return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_dir + name, p) for p in excludes)
+            return (rel_dir + name in skip_dirs
+                    or any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_dir + name, p) for p in excludes))
 
         dirnames[:] = [d for d in dirnames if not skip(d)]
         for f in filenames:

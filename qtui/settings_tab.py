@@ -200,6 +200,8 @@ class SettingsTab(QWidget):
         sync.addWidget(self._help(ui_model.POLL_HELP))
         self.interval_menu = self._menu(sync, ui_model.INTERVAL_LABEL, o.intervals, o.interval)
         sync.addWidget(self._help(ui_model.INTERVAL_HELP))
+        self.full_check_menu = self._menu(sync, ui_model.FULL_CHECK_LABEL, o.full_checks, o.full_check)
+        sync.addWidget(self._help(ui_model.FULL_CHECK_HELP))
         self.notify_sw = self._switch(sync, ui_model.NOTIFY_LABEL, o.notify, self.save_options)
         self.startup_sw = self._switch(sync, ui_model.STARTUP_LABEL, self.app.startup_enabled(),
                                        self.toggle_startup)
@@ -273,7 +275,8 @@ class SettingsTab(QWidget):
             self.app.cfg, interval=self.interval_menu.currentText(), poll=self.poll_menu.currentText(),
             limit=self.limit_menu.currentText(), priority=self.priority.checkedButton().text(),
             watch=self.watch_sw.isChecked(), notify=self.notify_sw.isChecked(),
-            metered=self.metered_sw.isChecked(), auto_update=self.auto_update_sw.isChecked())
+            metered=self.metered_sw.isChecked(), auto_update=self.auto_update_sw.isChecked(),
+            full_check=self.full_check_menu.currentText())
         if cfg != self.app.cfg:
             self.app.save_config(cfg)
 

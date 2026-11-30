@@ -34,7 +34,7 @@ from pathlib import Path
 import gdocs
 from downloader import PARALLEL
 from drive_sync import FOLDER_MIME, NotEnoughSpace, StorageFullMixin, log_event, md5_of
-from progress import Paused
+from progress import Paused, StepAside, unfinish
 
 DISK_MARGIN = 200 * 1024 * 1024   # keep this much free on the PC's disk after a download
 
@@ -44,6 +44,8 @@ PARALLEL_DOWNLOADS = PARALLEL  # one setting, shared with the tray menu's file l
 QUEUED = object()  # _file() result: a download was started in the background
 DEFERRED = object()  # _file() result: a new PC file, sent at the end (it may turn out to be a move)
 SAVE_EVERY = 30.0  # seconds between saves of the sync state during a long sync
+LIST_BATCH = 50    # full check: Drive folders asked about in one request (Google's limit is about this)
+LISTING_FRESH = 60.0  # seconds a folder listing fetched ahead of time may be used
 
 
 class _Done:
@@ -134,6 +136,14 @@ class TwoWaySyncer(StorageFullMixin):
         self.pool: ThreadPoolExecutor | None = None
         self.pending: list = []           # (future, job) of downloads not yet recorded
         self.count_as_we_go = False       # quick sync: add each folder's files to the progress total
+        self.should_yield = None          # full check: True = end early, changes are waiting (see run)
+        self.skip_dirs: set[str] = set()  # folders finished before a full check stepped aside
+        self.done_dirs: set[str] = set()  # folders this full check has finished
+        # Full check: Drive folders whose contents are fetched ahead, LIST_BATCH per request (one
+        # request per folder took 95 minutes for 12,000 folders). id -> (when fetched, items).
+        self._ahead: dict[str, tuple[float, list]] = {}
+        self._to_list: list[str] = []     # known folder ids in the order the check reaches them
+        self._next_ahead = 0
         self._last_save = time.monotonic()
         self.excludes, self.state_path, self.on_event = excludes, state_path, on_event
         self.progress = progress  # progress.Progress - percentage / current file for the UI
@@ -374,9 +384,13 @@ class TwoWaySyncer(StorageFullMixin):
         return targets
 
     # -- main ------------------------------------------------------------------
-    def run(self, targets: set[str] | None = None) -> dict:
+    def run(self, targets: set[str] | None = None, *, resume=None, should_yield=None) -> dict:
         """Sync everything, or (targets) only those folders - each one's own files and subfolders;
-        a subfolder is only gone into when it is new or deleted on one side."""
+        a subfolder is only gone into when it is new or deleted on one side.
+
+        Full check only: should_yield() is asked between files; True ends the check early (stats
+        "partial", with "done_dirs": the folders it finished) so waiting changes can sync first.
+        resume: those folders, to carry on a check that ended early without looking at them again."""
         start = time.monotonic()
         status = self.drive.folder_status(self.root_id)
         if status != "ok":
@@ -384,13 +398,25 @@ class TwoWaySyncer(StorageFullMixin):
                 "The Google Drive folder for this sync was deleted, moved to trash or is no longer "
                 "accessible - nothing on this PC was changed. Restore it on Drive, or choose another "
                 "Drive folder (Folders → Edit).")
-        self.count_as_we_go = targets is not None   # a full sync counted its files up front
+        full = targets is None
+        self.should_yield = should_yield if full else None
+        self.skip_dirs = set(resume or ()) if full else set()
+        self.done_dirs = set(self.skip_dirs)
+        self._ahead, self._next_ahead = {}, 0
+        self._to_list = self._walk_order() if full and hasattr(self.drive, "list_children_of") else []
+        # A full sync counted its files up front (but not when carrying on: those are counted here).
+        self.count_as_we_go = not full or bool(self.skip_dirs)
+        stepped_aside = False
         try:
             with ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="download") as pool:
                 self.pool = pool
                 try:
-                    if targets is None:
-                        self._dir(self.local_root, self.root_id, "")
+                    if full:
+                        try:
+                            self._dir(self.local_root, self.root_id, "")
+                        except StepAside:
+                            stepped_aside = True
+                            self._leave_for_later()
                     else:
                         # Parents first: they may delete or replace a folder that is also listed.
                         for rel in sorted(targets, key=lambda r: (r.count("/") if r else -1, r)):
@@ -399,10 +425,11 @@ class TwoWaySyncer(StorageFullMixin):
                             if not b or b.get("t") != "d" or not b.get("id") or not path.is_dir():
                                 continue            # already handled while syncing its parent
                             self._dir(path, b["id"], rel, deep=False)
-                    self._settle_moves()
+                    if not stepped_aside:
+                        self._settle_moves()
                 finally:
                     self._finish_downloads(wait=True)   # record every download before saving state
-            if targets is None:
+            if full and not stepped_aside:
                 # Every folder was looked at, so every Google Doc has its shortcut now. Not set any
                 # earlier: a full check stopped half-way (app closed, paused) must run again next time.
                 self.links_known = True
@@ -410,9 +437,12 @@ class TwoWaySyncer(StorageFullMixin):
             self.pool = None
             self._save()
         s = self.stats
+        if stepped_aside:
+            s["partial"], s["done_dirs"] = True, set(self.done_dirs)
         log.info("Done in %.1fs (two-way, %s): %d uploaded, %d updated, %d downloaded, %d to Recycle Bin, "
                  "%d to Drive trash, %d conflicts, %d unchanged, %d errors", time.monotonic() - start,
-                 "everything" if targets is None else f"{len(targets)} changed folder(s)",
+                 ("everything, stopped early for new changes" if stepped_aside else "everything")
+                 if full else f"{len(targets)} changed folder(s)",
                  s["uploaded"], s["updated"], s["downloaded"], s["deleted_local"], s["trashed"],
                  s["conflicts"], s["unchanged"], s["errors"])
         return s
@@ -420,6 +450,8 @@ class TwoWaySyncer(StorageFullMixin):
     def _dir(self, local_dir: Path, remote_id: str, rel_dir: str, deep: bool = True) -> None:
         if rel_dir and self._in_skipped(rel_dir):
             return                                  # skipped: left alone on both sides
+        if deep and rel_dir in self.skip_dirs:
+            return                                  # finished before this full check stepped aside
         try:
             local = {}
             for e in os.scandir(local_dir):
@@ -428,7 +460,7 @@ class TwoWaySyncer(StorageFullMixin):
                     continue
                 local[e.name.casefold()] = e
             remote = {}
-            for item in self.drive.list_children(remote_id):
+            for item in self._list_remote(remote_id):
                 if not self._is_syncable_remote(item) or self._excluded(item["name"], _join(rel_dir, item["name"])):
                     continue
                 name = _pc_name(item)
@@ -448,6 +480,7 @@ class TwoWaySyncer(StorageFullMixin):
             self.progress.add_total(len(sizes), sum(sizes))
 
         for key in sorted(set(local) | set(remote) | set(known)):
+            self._maybe_step_aside()
             L, R = local.get(key), remote.get(key)
             name = L.name if L else _pc_name(R) if R else known[key]
             rel = _join(rel_dir, name)
@@ -456,6 +489,8 @@ class TwoWaySyncer(StorageFullMixin):
             except Exception as e:  # noqa: BLE001 - keep going with the other files
                 self._fail(rel, "Couldn't sync", e)
             self._save_now_and_then()
+        if deep:
+            self.done_dirs.add(rel_dir)
 
     def _save_now_and_then(self) -> None:
         """Save progress during a long sync, so a restart or crash doesn't lose it (each entry only
@@ -587,6 +622,48 @@ class TwoWaySyncer(StorageFullMixin):
         finally:
             if self.progress:
                 self.progress.read_end()
+
+    def _walk_order(self) -> list[str]:
+        """Drive ids of the folders synced before, in the order a full check reaches them (see _dir),
+        leaving out the ones it won't look at (finished before stepping aside, skipped, or deleted
+        on this PC - those are checked level by level instead, see _remote_has_new)."""
+        dirs = []
+        for rel, b in self.base.items():
+            if b.get("t") != "d" or not b.get("id") or self._in_skipped(rel):
+                continue
+            if not (self.local_root / rel).is_dir():
+                continue
+            parts = rel.split("/")
+            if any("/".join(parts[:i + 1]) in self.skip_dirs for i in range(len(parts))):
+                continue
+            dirs.append((tuple(p.casefold() for p in parts), b["id"]))
+        return [i for _key, i in sorted(dirs)]
+
+    def _list_remote(self, folder_id: str) -> list[dict]:
+        """What's in a Drive folder. A full check fetches it together with the next folders it will
+        reach, LIST_BATCH at a time; a listing fetched ahead is used only while fresh."""
+        got = self._ahead.pop(folder_id, None)
+        if got and time.monotonic() - got[0] <= LISTING_FRESH:
+            return got[1]
+        if not self._to_list:
+            return self.drive.list_children(folder_id)
+        batch = [folder_id]
+        while len(batch) < LIST_BATCH and self._next_ahead < len(self._to_list):
+            i = self._to_list[self._next_ahead]
+            self._next_ahead += 1
+            if i != folder_id and i not in self._ahead:
+                batch.append(i)
+        if len(batch) == 1:
+            return self.drive.list_children(folder_id)
+        found: dict[str, list] = {i: [] for i in batch}
+        for item in self._children_of(batch):
+            parent = item.pop("_parent")
+            item.pop("parents", None)
+            found[parent].append(item)
+        now = time.monotonic()
+        for i in batch[1:]:
+            self._ahead[i] = (now, found[i])
+        return found[folder_id]
 
     def _children_of(self, folder_ids: list[str]) -> list[dict]:
         """Items in these Drive folders, each marked with "_parent" (which of them it's in)."""
@@ -759,6 +836,26 @@ class TwoWaySyncer(StorageFullMixin):
         self.stats["uploaded"] += 1
         self._emit("uploaded", rel, message)
         self._remember_sent(rel, file_id, remote_id, path, lmd5, sig)
+
+    def _maybe_step_aside(self) -> None:
+        """Between files of a full check: end it early if changes are waiting (see run)."""
+        if self.should_yield and self.should_yield():
+            raise StepAside()
+
+    def _leave_for_later(self) -> None:
+        """A full check ends early. What waits for the end of a sync (new PC files that may be moves,
+        deletions) and downloads not started yet are left alone: their folders are looked at again
+        when the check carries on, so a move split across the two parts is still seen as a move."""
+        left = [x[0] for x in self.new_on_pc + self.gone_files + self.gone_dirs + self.new_links + self.gone_links]
+        self.new_on_pc, self.gone_files, self.gone_dirs, self.new_links, self.gone_links = [], [], [], [], []
+        still = []
+        for fut, job in self.pending:
+            if fut.cancel():
+                left.append(job[0])
+            else:
+                still.append((fut, job))
+        self.pending = still
+        unfinish(self.done_dirs, left)
 
     def _settle_moves(self) -> None:
         """New files on this PC that match one that's gone from its old place (same content and size)

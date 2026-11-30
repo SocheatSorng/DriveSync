@@ -420,6 +420,7 @@ LIMITS = {"No limit": 0, "256 KB/s": 256, "512 KB/s": 512, "1 MB/s": 1024, "2 MB
 POLLS = {"Every 5 seconds": 5, "Every 10 seconds": 10, "Every 30 seconds": 30, "Every minute": 60}
 INTERVALS = {"Every 5 minutes": 5, "Every 15 minutes": 15, "Every 30 minutes": 30, "Every hour": 60,
              "Every 3 hours": 180, "Every 6 hours": 360, "Once a day": 1440}
+FULL_CHECKS = {"Once a day": 1, "Once a week": 7, "Once a month": 30, "Never": 0}
 APPEARANCES = ("System", "Light", "Dark")
 PRIORITIES = ("Normal", "High")
 
@@ -429,8 +430,12 @@ WATCH_HELP = "New, changed, renamed and deleted files are synced a few seconds a
 POLL_LABEL = "Check Google Drive for changes"
 POLL_HELP = "Two-way folders: how quickly changes made on Drive reach this PC. Each check is one tiny request."
 INTERVAL_LABEL = "Look for missed changes"
-INTERVAL_HELP = ("Two-way folders compare file sizes and times on this PC (a few seconds, no internet) and check "
-                 "every file on both sides once a day. Sync now checks every file right away.")
+INTERVAL_HELP = ("Two-way folders compare file sizes and times on this PC (a few seconds, no internet). "
+                 "Sync now checks every file right away.")
+FULL_CHECK_LABEL = "Check every file on both sides"
+FULL_CHECK_HELP = ("Two-way folders: a safety net for changes that were somehow missed. Changes are normally "
+                   "found within seconds without it. Big folders take a while (it runs in the background, and "
+                   "your changes don't wait for it). A folder's first sync and Sync now always check every file.")
 NOTIFY_LABEL = "Show a notification when files are uploaded"
 STARTUP_LABEL = "Start Drive Sync when I sign in to Windows"
 PRIORITY_LABEL = "Priority"
@@ -455,6 +460,8 @@ QUIT_QUESTION = "Quit Drive Sync? Folders won't sync until it starts again."
 class OptionLabels:
     interval: str
     intervals: list[str]     # the menu (a value set outside it is listed first)
+    full_check: str
+    full_checks: list[str]   # the menu (a value set outside it is listed first)
     poll: str
     limit: str
     priority: str
@@ -470,17 +477,22 @@ def option_labels(cfg: dict) -> OptionLabels:
     current = next((k for k, v in INTERVALS.items() if v == cfg.get("interval_minutes")), None)
     intervals = list(INTERVALS) if current else [f"Every {cfg.get('interval_minutes')} minutes", *INTERVALS]
     poll = next((k for k, v in POLLS.items() if v == cfg.get("drive_poll_seconds", 10)), "Every 10 seconds")
+    days = cfg.get("full_check_days", 7)
+    full_check = next((k for k, v in FULL_CHECKS.items() if v == days), None)
+    full_checks = list(FULL_CHECKS) if full_check else [f"Every {days} days", *FULL_CHECKS]
     limit = next((k for k, v in LIMITS.items() if v == cfg.get("speed_limit_kbps", 0)),
                  f"{cfg.get('speed_limit_kbps')} KB/s")
-    return OptionLabels(current or intervals[0], intervals, poll, limit,
+    return OptionLabels(current or intervals[0], intervals, full_check or full_checks[0], full_checks, poll, limit,
                         "High" if cfg.get("high_priority") else "Normal", bool(cfg.get("watch_changes", True)),
                         bool(cfg.get("notify_on_changes")), bool(cfg.get("pause_on_metered")),
                         bool(cfg.get("auto_update", True)), cfg.get("appearance", "System"))
 
 
 def options_cfg(cfg: dict, *, interval: str, poll: str, limit: str, priority: str, watch: bool, notify: bool,
-                metered: bool, auto_update: bool) -> dict:
+                metered: bool, auto_update: bool, full_check: str | None = None) -> dict:
     """The settings with the options as chosen; a label not in the menus keeps the saved value."""
+    if full_check in FULL_CHECKS:
+        cfg = dict(cfg, full_check_days=FULL_CHECKS[full_check])
     return dict(cfg, interval_minutes=INTERVALS.get(interval, cfg.get("interval_minutes", 15)),
                 notify_on_changes=notify, watch_changes=watch, drive_poll_seconds=POLLS.get(poll, 10),
                 high_priority=priority == "High", pause_on_metered=metered, auto_update=auto_update,

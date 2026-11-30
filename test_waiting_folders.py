@@ -66,6 +66,7 @@ class WaitingFolderTests(unittest.TestCase):
         app.wake = threading.Event()
         app.ui = queue.Queue()
         app.paused = False
+        app.full_round, app.next_poll = None, 0.0
         app.watcher = mock.Mock(watched=1)
         app.remote_ids, app.storage_full, app._full_notified = {}, {}, frozenset()
         app.progress, app.file_lines, app.menu_file_lines = None, [], []
