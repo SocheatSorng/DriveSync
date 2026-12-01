@@ -26,7 +26,7 @@ import browsers
 import ui_model
 import updater
 from qtui import style
-from qtui.widgets import Switch, button, dot, frame, label, safe, scroll, segments
+from qtui.widgets import NoWheelComboBox, Switch, button, dot, frame, label, safe, scroll, segments
 from version import __version__
 
 STATUS_ROLES = {"muted": "muted", "error": "error"}
@@ -145,7 +145,7 @@ class SettingsTab(QWidget):
 
         pr = QHBoxLayout()
         pr.addWidget(label(ui_model.PROFILE_LABEL, "muted"))
-        menu = QComboBox()
+        menu = NoWheelComboBox()   # scrolling past it mustn't switch the account's browser profile
         labels = list(choices)
         current = ui_model.profile_label(self.app.account_profile(a["email"]), choices)
         if current not in labels:
@@ -260,7 +260,7 @@ class SettingsTab(QWidget):
     def _menu(self, parent: QVBoxLayout, text: str, items: list[str], current: str) -> QComboBox:
         row = QHBoxLayout()
         row.addWidget(label(text))
-        menu = QComboBox()
+        menu = NoWheelComboBox()   # scrolling the page past it mustn't change the setting
         menu.addItems(items if current in items else [current, *items])
         menu.setCurrentText(current)
         menu.setMinimumWidth(180)

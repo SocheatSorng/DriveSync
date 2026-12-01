@@ -16,6 +16,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QAbstractButton,
     QButtonGroup,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -64,6 +65,14 @@ def scroll(inner: QWidget) -> QScrollArea:
     s.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     s.setWidget(inner)
     return s
+
+
+class NoWheelComboBox(QComboBox):
+    """A drop-down the mouse wheel can't change: the wheel scrolls the page around it instead, so
+    scrolling past it never picks a different choice by accident. Click it to choose."""
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:  # noqa: N802 - Qt's name
+        event.ignore()   # hand the wheel to the parent (the page's scroll area)
 
 
 def dot(state: str, role: str = "smalldot", size: int = 10) -> QLabel:

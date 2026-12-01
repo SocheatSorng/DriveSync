@@ -102,6 +102,27 @@ class AccountsSectionTests(unittest.TestCase):
         combo.setCurrentText("Default browser")
         app.set_account_profile.assert_called_with(A, None)
 
+    def test_no_drop_down_changes_on_mouse_wheel(self):
+        """Scrolling the Settings page over any drop-down must scroll the page, not change the choice."""
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        app, t = self.tab()
+        combos = t.findChildren(QComboBox)
+        self.assertGreaterEqual(len(combos), 6)    # 2 profile menus + poll, interval, full check, limit
+        app.set_account_profile.reset_mock()
+        app.save_config.reset_mock()
+        for combo in combos:
+            before = combo.currentText()
+            for dy in (-120, 120, -120):
+                ev = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, dy),
+                                 Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                                 Qt.ScrollPhase.NoScrollPhase, False)
+                QApplication.sendEvent(combo, ev)
+                self.assertFalse(ev.isAccepted())                # passed on to the page's scroll area
+            self.assertEqual(combo.currentText(), before)
+        app.set_account_profile.assert_not_called()
+        app.save_config.assert_not_called()
+
     def test_add_account_and_cancel(self):
         app, t = self.tab()
         with mock.patch.object(AddAccountDialog, "ask", return_value=(True, "edge|Default")) as ask:
