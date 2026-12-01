@@ -193,6 +193,7 @@ class AppTests(unittest.TestCase):
         app.metered_held = False
         app.full_round = None
         app.next_poll = float("inf")
+        app._full_reset = {}
         app.watcher = mock.Mock(watched=1)
         app.remote_ids, app.storage_full, app._full_notified = {}, {}, frozenset()
         app.progress, app.file_lines, app.menu_file_lines = None, [], []
@@ -207,14 +208,17 @@ class AppTests(unittest.TestCase):
     def key(self, f):
         return tray_app.App.folder_key(f, [EMAIL])
 
-    def round(self, app, yield_in=None, **kwargs):
-        """Run one sync round with a fake engine; returns [(folder, what it was asked)]."""
+    def round(self, app, yield_in=None, during=None, part1=None, **kwargs):
+        """Run one sync round with a fake engine; returns [(folder, what it was asked)].
+        during(local, kw): called while a folder syncs. part1: extra stats of the stepped-aside part."""
         calls = []
 
         def fake_sync(drive, local, **kw):
             calls.append((local, kw))
+            if during:
+                during(local, kw)
             if local == yield_in and kw.get("should_yield") and not kw.get("resume"):
-                return {"scope": "partial", "done_dirs": {"Done"}}
+                return {"scope": "partial", "done_dirs": {"Done", "Other"}, **(part1 or {})}
             return {"scope": "quick" if kw.get("quick") else "full"}
 
         with mock.patch.object(tray_app, "sync_folder", fake_sync), \
@@ -231,7 +235,7 @@ class AppTests(unittest.TestCase):
         # Resumed: A carries on from where it was, B gets its full check (it was "Sync now").
         calls = self.round(app, trigger="scheduled", scan=True)
         self.assertEqual([c[0] for c in calls], [A["local"], B["local"]])
-        self.assertEqual(calls[0][1]["resume"], {"Done"})
+        self.assertEqual(calls[0][1]["resume"], {"Done", "Other"})
         self.assertIsNone(calls[1][1]["quick"])                   # B: every file, as asked
         self.assertIsNone(app.full_round)
         self.assertIn(self.app_key(A), app.sync_state["last_full"])
@@ -270,6 +274,84 @@ class AppTests(unittest.TestCase):
         self.round(app, yield_in=A["local"], trigger="scheduled", scan=True)
         self.round(app, only={self.key(B)}, trigger="changes")
         self.assertIn("Checking all files", app.states[-1][1])
+
+    # -- security review fixes ------------------------------------------------------------
+    def in_round(self, app, **round_kw):
+        """A check of every folder that stepped aside in A (A finished "Done" and "Other")."""
+        self.round(app, yield_in=A["local"], trigger="scheduled", full=True, scan=True, **round_kw)
+        self.assertIsNotNone(app.full_round)
+
+    def test_review1_a_change_in_an_overdue_folder_stays_quick(self):
+        """Finding 1: a change sync of a folder whose weekly check is due turned into a check of every
+        file that couldn't step aside."""
+        app = self.app()
+        app.sync_state["last_full"][self.app_key(A)] = time.time() - 30 * 86400
+        self.in_round(app)
+        app.changes.mark(self.key(A), paths=[A["local"] + "\\Done\\x.txt"])
+        calls = self.round(app, only={self.key(A)}, trigger="changes")
+        self.assertIsNotNone(calls[0][1]["quick"])                    # only what changed
+        self.assertIsNotNone(app.full_round)                          # the check still carries on
+
+    def test_review1_never_checked_folder_hands_its_change_to_the_check(self):
+        app = self.app()                                              # A never fully checked
+        self.in_round(app)
+        app.changes.mark(self.key(A), paths=[A["local"] + "\\Done\\x.txt"])
+        calls = self.round(app, only={self.key(A)}, trigger="changes")
+        self.assertEqual(calls, [])                                   # no second check of every file
+        self.assertEqual(app.full_round["done"][self.key(A)], {"Other"})   # "Done" is looked at again
+
+    def test_review1_drive_change_in_never_checked_folder_rechecks_it_all(self):
+        app = self.app()
+        self.in_round(app)
+        app.sync_state["pending"][self.app_key(A)] = ["changed-on-drive"]
+        app.changes.mark(self.key(A), settle=0)
+        self.round(app, only={self.key(A)}, trigger="drive")
+        self.assertNotIn(self.key(A), app.full_round["done"])        # where it is isn't known: all of A
+
+    def test_review2_drive_changes_found_during_the_check_are_kept(self):
+        """Finding 2: ids found by a poll during the check were wiped when it ended."""
+        app = self.app()
+        k = self.app_key(A)
+        app.sync_state["pending"][k] = ["before"]
+
+        def poll_during(local, kw):
+            if local == A["local"]:
+                app.sync_state["pending"][k] = sorted(set(app.sync_state["pending"].get(k, ())) | {"late"})
+        self.round(app, trigger="scheduled", full=True, scan=True, during=poll_during)
+        self.assertEqual(app.sync_state["pending"][k], ["late"])
+
+    def test_review2_kept_across_a_step_aside_too(self):
+        app = self.app()
+        k = self.app_key(A)
+        app.sync_state["pending"][k] = ["before"]
+
+        def poll_during(local, kw):
+            if local == A["local"] and not kw.get("resume"):
+                app.sync_state["pending"][k] = sorted(set(app.sync_state["pending"].get(k, ())) | {"late"})
+        self.in_round(app, during=poll_during)
+        self.round(app, trigger="scheduled", scan=True)              # carries on and finishes A
+        self.assertEqual(app.sync_state["pending"][k], ["late"])
+
+    def test_review3_problems_before_the_step_aside_are_reported(self):
+        app = self.app()
+        self.in_round(app, part1={"errors": 1})
+        self.round(app, trigger="scheduled", scan=True)
+        self.assertEqual(app.states[-1][0], "error")
+        self.assertIn("1 problem", app.states[-1][1])
+
+    def test_review3_a_lost_place_in_the_change_list_during_a_check_is_not_hidden(self):
+        """Finding 3b: Google's change list restarted mid-check: the check must not record "every file
+        checked", since changes in folders it had already looked at are unknown."""
+        app = self.app()
+        k = self.app_key(A)
+
+        def reset_during(local, kw):
+            if local == A["local"]:
+                app._forget_full(k)
+        self.round(app, trigger="scheduled", full=True, scan=True, during=reset_during)
+        self.assertNotIn(k, app.sync_state["last_full"])
+        self.round(app, trigger="scheduled", full=True, scan=True)  # the next check counts
+        self.assertIn(k, app.sync_state["last_full"])
 
     def test_change_syncs_never_step_aside(self):
         app = self.app()

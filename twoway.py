@@ -139,6 +139,8 @@ class TwoWaySyncer(StorageFullMixin):
         self.should_yield = None          # full check: True = end early, changes are waiting (see run)
         self.skip_dirs: set[str] = set()  # folders finished before a full check stepped aside
         self.done_dirs: set[str] = set()  # folders this full check has finished
+        self.problems = 0                 # items that failed (their folders aren't finished)
+        self._ahead_ids: set[str] = set()  # Drive items from a listing fetched ahead (_still_on_drive)
         # Full check: Drive folders whose contents are fetched ahead, LIST_BATCH per request (one
         # request per folder took 95 minutes for 12,000 folders). id -> (when fetched, items).
         self._ahead: dict[str, tuple[float, list]] = {}
@@ -265,6 +267,8 @@ class TwoWaySyncer(StorageFullMixin):
                 log.debug("Activity hook failed: %s", e)
 
     def _fail(self, rel: str, what: str, e: Exception) -> None:
+        self.problems += 1
+        unfinish(self.done_dirs, [rel])   # a full check carrying on looks at it again
         if self._fail_full(rel, e):
             return
         log.error("%s %s: %s", what, rel or str(self.local_root), e)
@@ -452,6 +456,7 @@ class TwoWaySyncer(StorageFullMixin):
             return                                  # skipped: left alone on both sides
         if deep and rel_dir in self.skip_dirs:
             return                                  # finished before this full check stepped aside
+        problems = self.problems
         try:
             local = {}
             for e in os.scandir(local_dir):
@@ -489,7 +494,7 @@ class TwoWaySyncer(StorageFullMixin):
             except Exception as e:  # noqa: BLE001 - keep going with the other files
                 self._fail(rel, "Couldn't sync", e)
             self._save_now_and_then()
-        if deep:
+        if deep and self.problems == problems:      # nothing in it (or below) failed
             self.done_dirs.add(rel_dir)
 
     def _save_now_and_then(self) -> None:
@@ -644,6 +649,7 @@ class TwoWaySyncer(StorageFullMixin):
         reach, LIST_BATCH at a time; a listing fetched ahead is used only while fresh."""
         got = self._ahead.pop(folder_id, None)
         if got and time.monotonic() - got[0] <= LISTING_FRESH:
+            self._ahead_ids.update(i["id"] for i in got[1])
             return got[1]
         if not self._to_list:
             return self.drive.list_children(folder_id)
@@ -656,7 +662,7 @@ class TwoWaySyncer(StorageFullMixin):
         if len(batch) == 1:
             return self.drive.list_children(folder_id)
         found: dict[str, list] = {i: [] for i in batch}
-        for item in self._children_of(batch):
+        for item in self._children_of(batch):     # an item in several of these folders: in each
             parent = item.pop("_parent")
             item.pop("parents", None)
             found[parent].append(item)
@@ -671,9 +677,11 @@ class TwoWaySyncer(StorageFullMixin):
         if hasattr(self.drive, "list_children_of"):
             out = []
             for item in self.drive.list_children_of(folder_ids):
-                parent = next((p for p in item.get("parents", ()) if p in wanted), None)
-                if parent:
-                    out.append({**item, "_parent": parent})
+                # Old Drive items can have several parents: listed once, they belong to each of them
+                # (missing from a folder would look like "deleted on Drive").
+                for parent in item.get("parents", ()):
+                    if parent in wanted:
+                        out.append({**item, "_parent": parent})
             return out
         return [{**item, "_parent": f} for f in folder_ids for item in self.drive.list_children(f)]
 
@@ -688,6 +696,8 @@ class TwoWaySyncer(StorageFullMixin):
             l_changed = not B or B.get("md5") != lmd5
             r_changed = not B or B.get("md5") != rmd5
             if l_changed and not r_changed:
+                if not self._still_on_drive(R):
+                    return self._changed_meanwhile(rel)
                 self._xfer("update", rel, sig[0], self.drive.update, R["id"], path)
                 self.stats["updated"] += 1
                 self._emit("updated", rel)
@@ -715,6 +725,8 @@ class TwoWaySyncer(StorageFullMixin):
                 if self.can_move:
                     self.gone_files.append((rel, R, B))        # trashed at the end, unless it moved
                     return
+                if not self._still_on_drive(R):
+                    return self._changed_meanwhile(rel)
                 self.drive.trash(R["id"])                      # deleted on PC
                 self.stats["trashed"] += 1
                 self._emit("trashed", rel, "Deleted on this PC")
@@ -857,6 +869,19 @@ class TwoWaySyncer(StorageFullMixin):
         self.pending = still
         unfinish(self.done_dirs, left)
 
+    def _still_on_drive(self, R: dict) -> bool:
+        """Before overwriting or trashing a Drive file known from a listing fetched ahead (up to
+        LISTING_FRESH old): is it still the version that listing showed? Asked for that one file."""
+        if R["id"] not in self._ahead_ids or not hasattr(self.drive, "md5_of"):
+            return True
+        return self.drive.md5_of(R["id"]) == R.get("md5Checksum")
+
+    def _changed_meanwhile(self, rel: str) -> None:
+        """Changed on Drive since its folder was listed: left alone; the next sync sees both changes."""
+        self.stats["skipped"] += 1
+        self._emit("skipped", rel, "Changed on Google Drive during this check - looked at again next sync")
+        unfinish(self.done_dirs, [rel])
+
     def _settle_moves(self) -> None:
         """New files on this PC that match one that's gone from its old place (same content and size)
         were renamed or moved: do the same on Drive instead of uploading again. Then trash what's
@@ -897,6 +922,9 @@ class TwoWaySyncer(StorageFullMixin):
             if R["id"] in moved:
                 continue
             try:
+                if not self._still_on_drive(R):
+                    self._changed_meanwhile(rel)
+                    continue
                 self.drive.trash(R["id"])                      # deleted on PC
                 self.stats["trashed"] += 1
                 self._emit("trashed", rel, "Deleted on this PC")
@@ -965,6 +993,7 @@ class TwoWaySyncer(StorageFullMixin):
             except ChangedOnPC:
                 log.info("%s was saved on this PC while Drive's version was downloading - kept yours", rel)
                 self.stats["skipped"] += 1
+                unfinish(self.done_dirs, [rel])
                 self._emit("skipped", rel, "Saved on this PC while Drive's version was downloading - "
                                            "yours was kept; it's checked again next sync")
             except Exception as e:  # noqa: BLE001 - the other downloads carry on

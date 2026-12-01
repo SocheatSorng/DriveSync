@@ -58,6 +58,7 @@ class WaitingFolderTests(unittest.TestCase):
         app.change_tokens = app.sync_state["tokens"]
         app.changes = ChangeTracker()
         app.drive_marked = set()
+        app._full_reset = {}
         app.needs_signin = set()
         app.drive = FakeDrive()
         app.drives = {EMAIL: app.drive}

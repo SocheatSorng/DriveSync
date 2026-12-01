@@ -44,6 +44,7 @@ def new_app(state_path: Path, drive: FakeDrive):
     app.change_tokens = app.sync_state["tokens"]
     app.changes = ChangeTracker()
     app.drive_marked = set()
+    app._full_reset = {}
     app.needs_signin = set()
     app.drives = {EMAIL: drive}
     app.load_config = lambda: {"folders": [FOLDER]}
@@ -112,8 +113,8 @@ class QuickStateTests(unittest.TestCase):
         self.assertEqual(self.plan(app)["ids"], set())
 
     def checked_days_ago(self, app, days):
-        app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time() - days * 86400)
+        app._poll_drive()                                    # starts Google's change list
+        app.sync_state["last_full"][app._state_key(self.key)] = time.time() - days * 86400
 
     def test_every_file_weekly_by_default_and_on_sync_now(self):
         app = self.app()

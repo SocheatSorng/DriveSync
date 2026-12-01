@@ -184,8 +184,11 @@ class Drive:
         items, token = [], None
         while True:
             resp = self._exec(self.s.files().list(
-                q=q, fields=f"nextPageToken, files({fields})", pageSize=page_size, pageToken=token,
-                corpora="allDrives", includeItemsFromAllDrives=True, **self.ALL))
+                q=q, fields=f"nextPageToken, incompleteSearch, files({fields})", pageSize=page_size,
+                pageToken=token, corpora="allDrives", includeItemsFromAllDrives=True, **self.ALL))
+            if resp.get("incompleteSearch"):
+                raise IncompleteListing("Google Drive could only list part of this folder - it's tried "
+                                        "again next sync")
             items.extend(resp.get("files", []))
             token = resp.get("nextPageToken")
             if not token or (limit and len(items) >= limit):
@@ -333,6 +336,17 @@ class Drive:
         """The account's credentials (google-auth), taken from the API client."""
         return getattr(self.s._http, "credentials", None)
 
+    def md5_of(self, file_id: str) -> str | None:
+        """A file's checksum on Drive right now (None: deleted or trashed)."""
+        from googleapiclient.errors import HttpError
+        try:
+            f = self._exec(self.s.files().get(fileId=file_id, fields="md5Checksum, trashed", **self.ALL))
+        except HttpError as e:
+            if getattr(e, "status_code", None) == 404 or getattr(e.resp, "status", None) == 404:
+                return None
+            raise
+        return None if f.get("trashed") else f.get("md5Checksum")
+
     def folder_status(self, folder_id: str) -> str:
         """'ok', 'trashed', 'missing' or 'not_folder'."""
         from googleapiclient.errors import HttpError
@@ -395,6 +409,11 @@ class Drive:
 # Sync logic
 # --------------------------------------------------------------------------- #
 DEFERRED = object()  # _sync_file() result: a new file, sent at the end (it may turn out to be a move)
+
+
+class IncompleteListing(Exception):
+    """Google said a folder listing may be missing items (incompleteSearch). Acting on it could look
+    like files were deleted on Drive, so the folder is left alone this time."""
 
 
 class NotEnoughSpace(Exception):
@@ -500,6 +519,7 @@ class Syncer(StorageFullMixin):
         self.should_yield = None          # True = end this full check early (see run)
         self.skip_dirs: set[str] = set()  # folders finished before the check stepped aside
         self.done_dirs: set[str] = set()  # folders this check has finished
+        self.problems = 0                 # items that failed (their folders aren't finished)
 
     # -- helpers ---------------------------------------------------------- #
     def _excluded(self, name: str, rel: str) -> bool:
@@ -542,6 +562,8 @@ class Syncer(StorageFullMixin):
                 log.debug("Activity hook failed: %s", e)
 
     def _fail(self, rel: str, what: str, e: Exception) -> None:
+        self.problems += 1
+        unfinish(self.done_dirs, [rel], sep=os.sep)   # a check carrying on looks at it again
         if self._fail_full(rel, e):
             return
         log.error("%s %s: %s", what, rel or str(self.local_root), e)
@@ -588,6 +610,7 @@ class Syncer(StorageFullMixin):
     def _sync_dir(self, local_dir: Path, remote_id: str | None, rel_dir: str) -> None:
         if rel_dir in self.skip_dirs:
             return  # finished before this full check stepped aside
+        problems = self.problems
         try:
             remote_items = self.drive.list_children(remote_id)
             entries = sorted(os.scandir(local_dir), key=lambda e: e.name.lower())
@@ -657,7 +680,8 @@ class Syncer(StorageFullMixin):
                     self._emit("trashed", rel)
                 except Exception as e:  # noqa: BLE001
                     self._fail(rel, "Couldn't move to Drive trash", e)
-        self.done_dirs.add(rel_dir)
+        if self.problems == problems:   # nothing in it (or below) failed
+            self.done_dirs.add(rel_dir)
 
     def _upload_new(self, path: Path, rel: str, st: os.stat_result, parent_id: str | None) -> None:
         self._act(f"Upload         {rel}", self._xfer, "upload", rel, st.st_size, self.drive.upload, path,

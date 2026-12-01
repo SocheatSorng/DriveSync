@@ -36,7 +36,7 @@ import updater
 from downloader import PARALLEL
 from downloader import apply_settings as apply_network_settings
 from drive_sync import APP_DIR, DEFAULT_EXCLUDES, RESOURCE_DIR, Drive, build_service, sync_folder
-from progress import Paused, Progress, count_files, human_size
+from progress import Paused, Progress, count_files, human_size, unfinish
 from version import __version__
 from watcher import ChangeTracker, FolderWatcher
 
@@ -221,9 +221,12 @@ class App:
         self.resume_full = False                    # a full check was paused part-way: finish it on resume
         # A full check that stepped aside so changes made meanwhile sync first (see _yield_check):
         # {"remaining": folder keys still to check, "done": key -> its finished folders,
-        #  "full": every file was asked for ("Sync now"), "trigger": what started it}
+        #  "full": every file was asked for ("Sync now"), "trigger": what started it,
+        #  "pending": key -> Drive changes waiting when its check began (the ones it handles),
+        #  "started": key -> when its check began, "totals" / "storage": what the parts so far did}
         self.full_round: dict | None = None
         self.next_poll = 0.0                        # when to ask Google next what changed on Drive
+        self._full_reset: dict[str, float] = {}     # folder -> when its "last fully checked" was dropped
         self.storage_full: dict[str, set[str]] = {}  # last sync: "drive" -> accounts, "pc" -> folders
         self._full_notified: frozenset = frozenset()  # what the last "storage full" notification said
         self.quota: dict[str, dict] = {}            # account -> {"limit", "usage", "at"} (Drive storage)
@@ -637,14 +640,14 @@ class App:
                     # folders get one full check (which also covers anything from before this point).
                     new_token = drive.changes_start_token()
                     for key in keys:
-                        self.sync_state["last_full"].pop(self._state_key(key), None)
+                        self._forget_full(self._state_key(key))
                 for key in keys:
                     if ids:
                         k = self._state_key(key)
                         pending = set(self.sync_state["pending"].get(k, ())) | ids
                         if len(pending) > MAX_PENDING_IDS:
                             pending = set()
-                            self.sync_state["last_full"].pop(k, None)   # too much changed: check it all
+                            self._forget_full(k)   # too much changed: check it all
                         self.sync_state["pending"][k] = sorted(pending)
                 self.change_tokens[email] = new_token
                 self._save_sync_state()     # token and pending ids together, so nothing is lost
@@ -655,6 +658,12 @@ class App:
                         self.changes.mark(key, settle=DRIVE_SETTLE_SECONDS)
             except Exception as e:  # noqa: BLE001 - offline etc.; the timer still covers it
                 log.debug("Couldn't check Drive for changes (%s): %s", email, e)
+
+    def _forget_full(self, k: str) -> None:
+        """This folder must be checked fully again. A check of every file already running doesn't
+        count: it may have looked at some folders before this point (see _synced)."""
+        self.sync_state["last_full"].pop(k, None)
+        self._full_reset[k] = time.time()
 
     @staticmethod
     def _is_bad_token(e: Exception) -> bool:
@@ -686,11 +695,13 @@ class App:
         except OSError as e:
             log.warning("Couldn't save sync state: %s", e)
 
-    def _quick_plan(self, f: dict, key, email: str | None, full: bool, scan: bool) -> dict | None:
-        """What a quick sync of this folder should look at, or None to check every file."""
+    def _quick_plan(self, f: dict, key, email: str | None, full: bool, scan: bool,
+                    ignore_age: bool = False) -> dict | None:
+        """What a quick sync of this folder should look at, or None to check every file.
+        ignore_age: its check of every file is under way (stepped aside), so a change sync stays quick."""
         k = self._state_key(key)
         last_full = self.sync_state["last_full"].get(k)
-        every = self._full_check_seconds()
+        every = None if ignore_age else self._full_check_seconds()
         if (full or f.get("mode", "two_way") != "two_way" or not last_full or email not in self.change_tokens
                 or (every is not None and time.time() - last_full > every)):
             return None
@@ -707,6 +718,24 @@ class App:
         except (TypeError, ValueError):
             days = FULL_CHECK_DAYS
         return days * 86400 if days > 0 else None
+
+    def _hand_to_round(self, f: dict, key, round_: dict) -> None:
+        """A change in a folder whose check of every file stepped aside, and which can't be synced on
+        its own (never fully checked, or upload-only): the check looks again at where it happened."""
+        done = round_["done"].get(key)
+        paths = self.changes.take_paths(key)
+        if not done:
+            return                             # nothing finished yet: the check gets to it anyway
+        if paths is None or self.sync_state["pending"].get(self._state_key(key)):
+            round_["done"].pop(key, None)      # where (or what on Drive) isn't known: all of it again
+            return
+        two_way = f.get("mode", "two_way") == "two_way"
+        rels = []
+        for path in paths:
+            rel = os.path.relpath(path, f["local"])
+            if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
+                rels.append(rel.replace(os.sep, "/") if two_way else rel)
+        unfinish(done, rels, sep="/" if two_way else os.sep)
 
     def _poll_interval(self) -> float:
         try:
@@ -930,14 +959,24 @@ class App:
         stepped_aside = False
         left: set = set()          # folders not finished because the check stepped aside
 
-        storage: dict[str, set[str]] = {}
+        # What the earlier parts of a stepped-aside check did counts too (problems, full storage).
+        storage: dict[str, set[str]] = {w: set(x) for w, x in (round_ or {}).get("storage", {}).items()}
         totals = dict(uploaded=0, updated=0, moved=0, trashed=0, downloaded=0, deleted_local=0, conflicts=0, errors=0)
+        for t, n in (round_ or {}).get("totals", {}).items():
+            totals[t] = totals.get(t, 0) + n
+        round_pending: dict = dict((round_ or {}).get("pending", {}))
+        round_started: dict = dict((round_ or {}).get("started", {}))
+        waiting = self.full_round if only is not None else None   # a check carries on after these changes
         # Decide per folder: only what changed, or every file.
         plans = []
         for f in folders:
             key = self.folder_key(f, known)
             email = self.folder_account(f, known)
-            plan = self._quick_plan(f, key, email, full, scan)
+            in_round = waiting is not None and key in waiting["remaining"]
+            plan = self._quick_plan(f, key, email, full, scan, ignore_age=in_round)
+            if plan is None and in_round:
+                self._hand_to_round(f, key, waiting)   # its check of every file covers it, not a second one
+                continue
             if plan is None:
                 if key not in done_dirs:       # (carrying on: a finished part isn't looked at again)
                     self.changes.take_paths(key)   # checking everything covers these
@@ -971,6 +1010,8 @@ class App:
         for (f, key, email, plan), (n_files, n_bytes) in zip(plans, counts, strict=True):
             if stepped_aside:
                 left.add(key)    # after the waiting changes
+                if plan:         # its changed paths were taken: sync them with the waiting changes
+                    self.changes.mark(key, settle=0, paths=plan["paths"])
                 continue
             if self.stopping.is_set() or self.paused or self._metered_hold():   # not done: keep for later
                 if plan:
@@ -979,6 +1020,12 @@ class App:
                     self.resume_full = True
                 continue
             started_at = time.time()
+            k = self._state_key(key)
+            if plan is None:
+                # The Drive changes this check handles: the ones waiting when it began. Ones found while
+                # it runs may be in parts it has already looked at, so they stay for a change sync.
+                round_pending.setdefault(key, set(self.sync_state["pending"].get(k, ())))
+                round_started.setdefault(key, started_at)
             self.set_state("syncing", "Checking changes…" if plan else "Checking all files…",
                            f"{f['local']}  →  {email}")
             run = activity.new_run(f["local"], email, trigger, f.get("drive_folder", ""))
@@ -1010,7 +1057,10 @@ class App:
                         totals[t] += s.get(t, 0)
                     for where in s.get("storage_full", ()):
                         storage.setdefault(where, set()).add(email if where == "drive" else f["local"])
-                    self._synced(key, plan, s, started_at)
+                    if plan is None:
+                        self._synced(key, plan, s, round_started[key], handled_ids=round_pending[key])
+                    else:
+                        self._synced(key, plan, s, started_at)
                     if s.get("scope") == "partial":
                         stepped_aside = True
                         left.add(key)
@@ -1042,7 +1092,10 @@ class App:
         self.file_lines, self.menu_file_lines = [], []
         if stepped_aside:
             self.full_round = {"remaining": left, "done": {k: v for k, v in done_dirs.items() if k in left},
-                               "full": full, "trigger": trigger}
+                               "full": full, "trigger": trigger,
+                               "pending": {k: v for k, v in round_pending.items() if k in left},
+                               "started": {k: v for k, v in round_started.items() if k in left},
+                               "totals": totals, "storage": storage}
             self.set_state("syncing", "Syncing new changes first…", "then carries on checking all files")
             return True
 
@@ -1113,13 +1166,15 @@ class App:
             self._full_notified = key
             self.notify(" ".join(notes))
 
-    def _synced(self, key, plan: dict | None, stats: dict, started_at: float) -> None:
+    def _synced(self, key, plan: dict | None, stats: dict, started_at: float, handled_ids=None) -> None:
         """Update the saved state after a folder synced: its Drive changes are handled now (unless
-        something failed - then they're looked at again), and when it was last fully checked."""
+        something failed - then they're looked at again), and when it was last fully checked.
+        handled_ids (a check of every file): the Drive changes waiting when it began."""
         k = self._state_key(key)
         if stats.get("scope") == "partial":
             return    # not finished: its Drive changes and "last checked" wait for the rest
-        if stats.get("scope") == "full" and key[1] in self.change_tokens:
+        reset_since = self._full_reset.get(k, 0) >= started_at   # Google's change list restarted meanwhile
+        if stats.get("scope") == "full" and key[1] in self.change_tokens and not reset_since:
             self.sync_state["last_full"][k] = started_at
         if stats.get("errors"):
             # Keep the Drive changes; the PC side is found again by the size/time comparison
@@ -1128,7 +1183,8 @@ class App:
                 self.changes.mark(key, settle=FULL_RETRY_SECONDS if stats.get("storage_full") else 120,
                                   paths=plan["paths"])
         else:
-            handled = set(plan["ids"]) if plan else set(self.sync_state["pending"].get(k, ()))
+            handled = set(plan["ids"]) if plan else set(
+                self.sync_state["pending"].get(k, ()) if handled_ids is None else handled_ids)
             left = set(self.sync_state["pending"].get(k, ())) - handled
             if left:
                 self.sync_state["pending"][k] = sorted(left)
