@@ -58,10 +58,14 @@ class QuickStateTests(unittest.TestCase):
         self.drive = FakeDrive()
         p1 = mock.patch.object(tray_app, "SYNC_STATE_PATH", self.state)
         p2 = mock.patch.object(tray_app.accounts, "list_accounts", lambda: [EMAIL])
-        p1.start()
-        p2.start()
-        self.addCleanup(p1.stop)
-        self.addCleanup(p2.stop)
+        # A clock that only moves when a test moves it. Python 3.11's time.time() on Windows ticks
+        # only every ~16 ms, so two calls in a row often return the same moment; a real clock made
+        # these tests pass on 3.13 and fail on 3.11 (CI). This makes every Python behave alike.
+        self.now = 1_700_000_000.0
+        p3 = mock.patch.object(tray_app.time, "time", lambda: self.now)
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup)
         self.key = tray_app.App.folder_key(FOLDER, [EMAIL])
 
@@ -71,17 +75,30 @@ class QuickStateTests(unittest.TestCase):
     def plan(self, app, full=False, scan=True):
         return app._quick_plan(FOLDER, self.key, EMAIL, full, scan)
 
+    def checked_fully(self, app):
+        """A check of every file finished, which began after Google's change list was set up (as in
+        the app). One that began at the very same moment counts as reset during it, and isn't kept."""
+        self.now += 1
+        app._synced(self.key, None, {"scope": "full"}, self.now)
+
+    def test_full_check_begun_as_change_list_restarted_is_not_kept(self):
+        """The tie the tests used to hit on Python 3.11: _synced stays cautious and checks again."""
+        app = self.app()
+        app._poll_drive()                                    # change list set up at self.now
+        app._synced(self.key, None, {"scope": "full"}, self.now)
+        self.assertIsNone(self.plan(app))
+
     def test_first_start_checks_everything_then_quick(self):
         app = self.app()
         app._poll_drive()                                    # starts Google's change list
         self.assertIsNone(self.plan(app))                    # never fully checked: check it all
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         self.assertIsNotNone(self.plan(app))                 # from now on: only what changed
 
     def test_changes_while_off_are_found_after_restart(self):
         app = self.app()
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         # App closed. Meanwhile someone edits a file on drive.google.com:
         self.drive.feed.append({"file-1", "folder-A"})
         app = self.app()                                     # next start
@@ -93,7 +110,7 @@ class QuickStateTests(unittest.TestCase):
     def test_changes_survive_a_crash_before_syncing(self):
         app = self.app()
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         self.drive.feed.append({"file-1"})
         app._poll_drive()                                    # seen and saved, then the app is killed
         app = self.app()
@@ -103,7 +120,7 @@ class QuickStateTests(unittest.TestCase):
     def test_handled_changes_are_forgotten_but_failed_ones_kept(self):
         app = self.app()
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         self.drive.feed.append({"file-1"})
         app._poll_drive()
         plan = self.plan(app)
@@ -147,7 +164,7 @@ class QuickStateTests(unittest.TestCase):
     def test_lost_place_in_change_list_means_full_check(self):
         app = self.app()
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         app.change_tokens[EMAIL] = "expired"                 # e.g. off for a very long time
         app._poll_drive()
         self.assertIsNone(self.plan(app))
@@ -156,13 +173,13 @@ class QuickStateTests(unittest.TestCase):
     def test_upload_only_folders_always_check_everything(self):
         app = self.app()
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         self.assertIsNone(app._quick_plan(dict(FOLDER, mode="upload"), self.key, EMAIL, False, True))
 
     def test_pc_paths_from_the_watcher_are_used_once(self):
         app = self.app()
         app._poll_drive()
-        app._synced(self.key, None, {"scope": "full"}, time.time())
+        self.checked_fully(app)
         app.changes.mark(self.key, paths=[r"C:\School\a.txt"])
         self.assertEqual(self.plan(app, scan=False)["paths"], {r"C:\School\a.txt"})
         self.assertEqual(self.plan(app, scan=False)["paths"], set())
