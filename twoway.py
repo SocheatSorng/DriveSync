@@ -34,6 +34,7 @@ from pathlib import Path
 import gdocs
 from downloader import PARALLEL
 from drive_sync import FOLDER_MIME, NotEnoughSpace, StorageFullMixin, log_event, md5_of
+from ignore_rules import IGNORE_FILE, IgnoreRules
 from progress import Paused, StepAside, unfinish
 
 DISK_MARGIN = 200 * 1024 * 1024   # keep this much free on the PC's disk after a download
@@ -112,7 +113,7 @@ def migration_base(local_root: Path, old_cache: dict, last_sync: float, excluded
     for dirpath, dirnames, filenames in os.walk(local_root):
         rel_dir = Path(dirpath).relative_to(local_root).as_posix()
         rel_dir = "" if rel_dir == "." else rel_dir
-        dirnames[:] = [d for d in dirnames if not excluded(d, _join(rel_dir, d))]
+        dirnames[:] = [d for d in dirnames if not excluded(d, _join(rel_dir, d), True)]
         for d in dirnames:
             try:
                 if _birth(os.stat(os.path.join(dirpath, d))) <= last_sync:
@@ -132,6 +133,7 @@ class TwoWaySyncer(StorageFullMixin):
                  state_path: Path, migrate_from: Path | None = None, on_event=None, recycle=None,
                  progress=None, parallel: int = PARALLEL_DOWNLOADS):
         self.drive, self.local_root, self.root_id = drive, local_root, remote_root_id
+        self.ignore = IgnoreRules(local_root)   # .driveignore files (on top of the excludes)
         self.parallel = max(1, parallel)  # downloads at once (measured ~4x faster for many small files)
         self.pool: ThreadPoolExecutor | None = None
         self.pending: list = []           # (future, job) of downloads not yet recorded
@@ -225,15 +227,17 @@ class TwoWaySyncer(StorageFullMixin):
         self._remember_file(rel, file_id, md5, sig)
 
     # -- helpers ---------------------------------------------------------------
-    def _excluded(self, name: str, rel: str) -> bool:
+    def _excluded(self, name: str, rel: str, is_dir: bool = False) -> bool:
+        """Skipped by a Settings pattern, or by a .driveignore (is_dir: for rules like "build/")."""
         import fnmatch
-        return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in self.excludes)
+        return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in self.excludes) \
+            or self.ignore.ignored(rel, is_dir)
 
     def _in_skipped(self, rel: str) -> bool:
-        """Is this path skipped, or inside a skipped folder? A quick sync goes straight to changed
+        """Is this folder skipped, or inside a skipped folder? A quick sync goes straight to changed
         folders, so a folder skipped after it was synced must not be entered from below."""
         parts = [p for p in rel.split("/") if p]
-        return any(self._excluded(parts[i], "/".join(parts[:i + 1])) for i in range(len(parts)))
+        return any(self._excluded(parts[i], "/".join(parts[:i + 1]), True) for i in range(len(parts)))
 
     def _xfer(self, action: str, rel: str, size: int, fn, *args):
         self._check_full(action)
@@ -327,7 +331,11 @@ class TwoWaySyncer(StorageFullMixin):
                 changed.add(rel_dir)
                 return
             for e in entries:
-                if e.is_symlink() or self._excluded(e.name, _join(rel_dir, e.name)):
+                try:
+                    if e.is_symlink() or self._excluded(e.name, _join(rel_dir, e.name), e.is_dir()):
+                        continue
+                except OSError:
+                    changed.add(rel_dir)
                     continue
                 key = e.name.casefold()
                 seen.add(key)
@@ -458,22 +466,21 @@ class TwoWaySyncer(StorageFullMixin):
             return                                  # finished before this full check stepped aside
         problems = self.problems
         try:
-            local = {}
-            for e in os.scandir(local_dir):
-                rel = _join(rel_dir, e.name)
-                if e.is_symlink() or self._excluded(e.name, rel):
-                    continue
-                local[e.name.casefold()] = e
+            local = {e.name.casefold(): e for e in os.scandir(local_dir) if not e.is_symlink()}
             remote = {}
             for item in self._list_remote(remote_id):
-                if not self._is_syncable_remote(item) or self._excluded(item["name"], _join(rel_dir, item["name"])):
-                    continue
-                name = _pc_name(item)
-                remote.setdefault(name.casefold(), item)  # duplicates on Drive: use the first
+                if self._is_syncable_remote(item):
+                    remote.setdefault(_pc_name(item).casefold(), item)  # duplicates on Drive: use the first
+            changed, done = self._rules_first(local, remote, rel_dir, local_dir, remote_id)
+            deep = deep or changed                  # new rules: look again at everything below
+            local = {k: e for k, e in local.items() if k != done
+                     and not self._excluded(e.name, _join(rel_dir, e.name), e.is_dir())}
+            remote = {k: i for k, i in remote.items() if k != done
+                      and not self._excluded(i["name"], _join(rel_dir, i["name"]), i["mimeType"] == FOLDER_MIME)}
         except Exception as e:  # noqa: BLE001
             self._fail(rel_dir, "Couldn't read folder", e)
             return
-        known = {n.casefold(): n for n in self.children.get(rel_dir, ())}
+        known = {n.casefold(): n for n in self.children.get(rel_dir, ()) if n.casefold() != done}
         if self.count_as_we_go and self.progress:
             sizes = []
             for e in local.values():
@@ -496,6 +503,43 @@ class TwoWaySyncer(StorageFullMixin):
             self._save_now_and_then()
         if deep and self.problems == problems:      # nothing in it (or below) failed
             self.done_dirs.add(rel_dir)
+
+    def _rules_first(self, local: dict, remote: dict, rel_dir: str, local_dir: Path,
+                     remote_id: str) -> tuple[bool, str | None]:
+        """A .driveignore that changed on either side since the last sync is synced before the rest
+        of its folder, so its rules apply to the rest straight away (on a new PC, ignored folders such
+        as node_modules are then never downloaded).
+
+        Returns (changed, done): changed = the rules here are new, so everything below this folder is
+        looked at again (what they no longer skip is synced; what they now skip is left alone on both
+        sides); done = the key of the .driveignore already synced here (None if it wasn't)."""
+        key = IGNORE_FILE.casefold()
+        L, R = local.get(key), remote.get(key)
+        known = next((n for n in self.children.get(rel_dir, ()) if n.casefold() == key), None)
+        B = self.base.get(_join(rel_dir, known)) if known else None
+        if (L is not None and L.is_dir()) or (R is not None and R["mimeType"] == FOLDER_MIME) \
+                or (B is not None and B.get("t") != "f"):
+            return False, None                        # a folder called .driveignore: just a folder
+        if L is None and R is None and B is None:
+            return False, None
+        name = L.name if L is not None else _pc_name(R) if R is not None else known
+        rel = _join(rel_dir, name)
+        local_same = (L is None) == (B is None) and (L is None or _sig(Path(L.path)) == (B["size"], B["mtime_ns"]))
+        remote_same = (R is None) == (B is None) and (R is None or R.get("md5Checksum") == B.get("md5"))
+        if local_same and remote_same:
+            return False, None
+        self.ignore.forget(rel_dir)
+        if self._excluded(name, rel):
+            return True, None                         # skipped itself: its rules still count
+        if self.count_as_we_go and self.progress and L is not None:
+            self.progress.add_total(1, (_sig(Path(L.path)) or (0, 0))[0])
+        try:
+            self._item(L, R, B, rel, local_dir, remote_id, name)
+            self._finish_downloads(wait=True)         # its new rules are on this PC before going on
+        except Exception as e:  # noqa: BLE001 - the rest of the folder is still synced
+            self._fail(rel, "Couldn't sync", e)
+        self.ignore.forget(rel_dir)
+        return True, key
 
     def _save_now_and_then(self) -> None:
         """Save progress during a long sync, so a restart or crash doesn't lose it (each entry only
@@ -575,7 +619,7 @@ class TwoWaySyncer(StorageFullMixin):
         """Anything in this PC folder that wasn't there (or was different) at the last sync?"""
         for dirpath, dirnames, filenames in os.walk(path):
             sub = Path(dirpath).relative_to(self.local_root).as_posix()
-            dirnames[:] = [d for d in dirnames if not self._excluded(d, f"{sub}/{d}")]
+            dirnames[:] = [d for d in dirnames if not self._excluded(d, f"{sub}/{d}", True)]
             for d in dirnames:
                 if f"{sub}/{d}" not in self.base:
                     return True
@@ -608,7 +652,7 @@ class TwoWaySyncer(StorageFullMixin):
                 nxt = {}
                 for item in items:
                     r = _join(level[item["_parent"]], _pc_name(item))
-                    if self._excluded(item["name"], r):
+                    if self._excluded(item["name"], r, item["mimeType"] == FOLDER_MIME):
                         continue
                     if item["mimeType"] == FOLDER_MIME:
                         if r not in self.base:

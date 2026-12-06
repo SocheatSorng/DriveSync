@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 import gdocs
+from ignore_rules import IgnoreRules
 from progress import StepAside, unfinish
 
 # Full Drive access: needed to browse and sync into folders you created yourself (and shared
@@ -496,6 +497,7 @@ class Syncer(StorageFullMixin):
         self.local_root = local_root
         self.remote_root_id = remote_root_id
         self.excludes = excludes
+        self.ignore = IgnoreRules(local_root)      # .driveignore files (on top of the excludes)
         self.delete = delete
         self.dry_run = dry_run
         self.state_path = state_path
@@ -522,9 +524,11 @@ class Syncer(StorageFullMixin):
         self.problems = 0                 # items that failed (their folders aren't finished)
 
     # -- helpers ---------------------------------------------------------- #
-    def _excluded(self, name: str, rel: str) -> bool:
+    def _excluded(self, name: str, rel: str, is_dir: bool = False) -> bool:
+        """Skipped by a Settings pattern, or by a .driveignore (is_dir: for rules like "build/")."""
         rel_posix = rel.replace(os.sep, "/")
-        return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_posix, p) for p in self.excludes)
+        return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_posix, p) for p in self.excludes) \
+            or self.ignore.ignored(rel_posix, is_dir)
 
     def _local_md5(self, path: Path, rel: str, st: os.stat_result) -> str:
         cached = self.cache.get(rel)
@@ -627,7 +631,11 @@ class Syncer(StorageFullMixin):
             if self.should_yield and self.should_yield():
                 raise StepAside()  # before this folder's trash step: it's looked at again later
             rel = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
-            if self._excluded(entry.name, rel):
+            try:
+                if self._excluded(entry.name, rel, entry.is_dir()):
+                    continue
+            except OSError as e:
+                self._fail(rel, "Couldn't read", e)
                 continue
             if entry.is_symlink():
                 log.debug("Skipping symlink %s", rel)
@@ -667,7 +675,7 @@ class Syncer(StorageFullMixin):
                 if item["id"] in kept_ids:
                     continue
                 rel = os.path.join(rel_dir, item["name"]) if rel_dir else item["name"]
-                if self._excluded(item["name"], rel):
+                if self._excluded(item["name"], rel, item["mimeType"] == FOLDER_MIME):
                     continue
                 if item["mimeType"] != FOLDER_MIME and "md5Checksum" not in item:
                     continue  # native Google Doc/Sheet etc. - never created by us, leave it

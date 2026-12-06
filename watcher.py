@@ -18,20 +18,25 @@ from collections.abc import Callable, Hashable
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from ignore_rules import IGNORE_FILE, IgnoreRules
+
 SETTLE_SECONDS = 4.0
 IGNORED_EVENT_TYPES = {"opened", "closed_no_write"}  # reading a file isn't a change
 
 log = logging.getLogger("drive_sync")
 
 
-def is_excluded(path: str, root: str, excludes: list[str]) -> bool:
-    """Same rules as the syncer: match the name or the path relative to the folder."""
+def is_excluded(path: str, root: str, excludes: list[str], rules: IgnoreRules | None = None,
+                is_dir: bool = False) -> bool:
+    """Same rules as the syncer: match the name or the path relative to the folder, plus the
+    folder's .driveignore files (rules)."""
     name = os.path.basename(path)
-    rel = os.path.relpath(path, root).replace(os.sep, "/") if path.startswith(root) else name
+    inside = path.startswith(root)
+    rel = os.path.relpath(path, root).replace(os.sep, "/") if inside else name
     parts = rel.split("/")
     # A change inside an excluded folder (e.g. node_modules/...) is excluded too.
     return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) or any(fnmatch.fnmatch(x, p) for x in parts)
-               for p in excludes)
+               for p in excludes) or (rules is not None and inside and rules.ignored(rel, is_dir))
 
 
 class _Handler(FileSystemEventHandler):
@@ -44,6 +49,7 @@ class _Handler(FileSystemEventHandler):
         # last-access-time updates as "modified" - e.g. when Drive Sync itself reads a file to
         # check it - which must not trigger another sync.
         self.seen: dict[str, tuple[int, int] | None] = {}
+        self.rules = IgnoreRules(self.root)   # this folder's .driveignore files
 
     def _content_changed(self, path: str) -> bool:
         try:
@@ -63,9 +69,12 @@ class _Handler(FileSystemEventHandler):
         if event.is_directory and event.event_type == "modified":
             return  # a folder "changes" whenever its contents do; the file events are enough
         paths = [os.path.normpath(os.fsdecode(p)) for p in (event.src_path, getattr(event, "dest_path", "")) if p]
+        for p in paths:
+            if os.path.basename(p).casefold() == IGNORE_FILE and p.startswith(self.root):
+                self.rules.forget()                  # new rules: read them again (the sync does too)
         relevant = [p for p in paths
                     if not os.path.normcase(p).startswith(self.ignore_under)  # Drive Sync's own logs/state
-                    and not is_excluded(p, self.root, self.excludes)]
+                    and not is_excluded(p, self.root, self.excludes, self.rules, event.is_directory)]
         if not relevant:
             return
         if event.is_directory and event.event_type == "attrib":

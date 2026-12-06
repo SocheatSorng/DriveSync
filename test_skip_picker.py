@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from drive_sync import DEFAULT_EXCLUDES, FOLDER_MIME
+from ignore_rules import IgnoreRules
 from skip_picker import pattern_for, split_patterns
 from test_twoway import FakeDrive as TwoWayFakeDrive
 from test_twoway import local_tree
@@ -13,7 +14,7 @@ from twoway import TwoWaySyncer
 
 def skipped(patterns, rel):
     """Ask the real sync code whether this path is skipped."""
-    fake = types.SimpleNamespace(excludes=patterns)
+    fake = types.SimpleNamespace(excludes=patterns, ignore=IgnoreRules(Path(tempfile.gettempdir()) / "no-such-folder"))
     return TwoWaySyncer._excluded(fake, rel.rsplit("/", 1)[-1], rel)
 
 

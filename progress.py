@@ -48,17 +48,20 @@ VERBS = {"upload": "Uploading", "update": "Updating", "download": "Downloading"}
 def count_files(root: str, excludes: list[str], skip_dirs=()) -> tuple[int, int]:
     """(files, total bytes) a sync of `root` will look at (same exclusion rules as the sync engines).
     skip_dirs: folders ("a/b") a full check finished before it stepped aside - not looked at again."""
+    from ignore_rules import IgnoreRules
     n = size = 0
     skip_dirs = set(skip_dirs)
+    rules = IgnoreRules(root)
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
         rel_dir = "" if rel_dir == "." else rel_dir + "/"
 
-        def skip(name, rel_dir=rel_dir):
+        def skip(name, is_dir=False, rel_dir=rel_dir):
             return (rel_dir + name in skip_dirs
-                    or any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_dir + name, p) for p in excludes))
+                    or any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_dir + name, p) for p in excludes)
+                    or rules.ignored(rel_dir + name, is_dir))
 
-        dirnames[:] = [d for d in dirnames if not skip(d)]
+        dirnames[:] = [d for d in dirnames if not skip(d, True)]
         for f in filenames:
             if skip(f):
                 continue
