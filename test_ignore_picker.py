@@ -193,5 +193,27 @@ class RequestTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.box.iterdir()], ["z.req.tmp"])
 
 
+class InstallerAndDocsTests(unittest.TestCase):
+    """Setup adds the menu entry for files and folders, removes it on uninstall, and the README
+    quotes the same text."""
+    root = Path(__file__).parent
+
+    def test_installer_registry(self):
+        iss = (self.root / "installer.iss").read_text(encoding="utf-8")
+        for kind in ("*", "Directory"):
+            key = f'Root: HKCU; Subkey: "Software\\Classes\\{kind}\\shell\\DriveSyncIgnore'
+            with self.subTest(kind=kind):
+                self.assertIn(f'{key}"; ValueType: string; ValueName: ""; ValueData: "{ip.MENU_TEXT}"; '
+                              f'Flags: uninsdeletekey', iss)
+                self.assertIn(f'{key}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"', iss)
+                self.assertIn(f'{key}\\command"; ValueType: string; ValueName: ""; '
+                              f'ValueData: """{{app}}\\DriveSync.exe"" --ignore ""%1"""', iss)
+        self.assertNotIn("HKLM", iss)
+
+    def test_readme(self):
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"**{ip.MENU_TEXT}**", readme)
+
+
 if __name__ == "__main__":
     unittest.main()

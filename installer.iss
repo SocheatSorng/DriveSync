@@ -59,6 +59,20 @@ Name: "{userdesktop}\Drive Sync"; Filename: "{app}\DriveSync.exe"; Tasks: deskto
 ; Same shortcut name and arguments as the app's own "Start with Windows" setting.
 Name: "{userstartup}\Drive Sync"; Filename: "{app}\DriveSync.exe"; Parameters: "--hidden"; Tasks: startup
 
+[Registry]
+; Explorer's right-click "Don't sync (Drive Sync)" for files (*) and folders (Directory): per user, no
+; administrator rights, removed on uninstall. Windows starts one DriveSync.exe --ignore per picked item;
+; the running app gathers them into one confirm window (ignore_picker.py). Player = also offered when
+; more than 15 items are selected.
+Root: HKCU; Subkey: "Software\Classes\*\shell\DriveSyncIgnore"; ValueType: string; ValueName: ""; ValueData: "Don't sync (Drive Sync)"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\DriveSyncIgnore"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\DriveSync.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\*\shell\DriveSyncIgnore"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\*\shell\DriveSyncIgnore\command"; ValueType: string; ValueName: ""; ValueData: """{app}\DriveSync.exe"" --ignore ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DriveSyncIgnore"; ValueType: string; ValueName: ""; ValueData: "Don't sync (Drive Sync)"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DriveSyncIgnore"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\DriveSync.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DriveSyncIgnore"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DriveSyncIgnore\command"; ValueType: string; ValueName: ""; ValueData: """{app}\DriveSync.exe"" --ignore ""%1"""
+
 [Run]
 ; Rebuild the per-user icon cache too (the old logo can survive ChangesAssociations alone).
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated skipifdoesntexist

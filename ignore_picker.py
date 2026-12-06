@@ -20,7 +20,8 @@ from pathlib import Path
 
 from ignore_rules import IGNORE_FILE, IgnoreRules
 
-QUIET_SECONDS = 0.7      # a multi-select's starts arrive within this of each other
+MENU_TEXT = "Don't sync (Drive Sync)"   # the menu entry (installer.iss writes it to the registry)
+QUIET_SECONDS = 2.0      # a multi-select's starts (one app start each, ~1 s apart at worst) arrive within this
 MAX_ITEMS = 500          # per window (a bigger selection: the rest are left out)
 MAX_PATH_CHARS = 32767   # Windows' longest path
 
@@ -211,4 +212,4 @@ def take_requests(box: Path, quiet: float = QUIET_SECONDS, now=time.time) -> lis
                 p.unlink()
             except OSError:
                 pass
-    return list(paths.values()) or None
+    return [paths[k] for k in sorted(paths)] or None     # by name: the order Windows starts them in means nothing
