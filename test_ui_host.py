@@ -56,6 +56,7 @@ class FakeApp:
         self.credentials_ready = lambda: True
         self.accounts_info = lambda: []
         self.show_flag = flag
+        self.take_ignore_requests = lambda: None   # nothing picked in Explorer
         self.cfg = {"appearance": "System"}
         self.quit_calls = 0
         self.notes = []

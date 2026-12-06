@@ -1083,4 +1083,13 @@ class MainWindow:
             except OSError:
                 pass
             self.show()
+        items = self.app.take_ignore_requests()     # picked with Explorer's "Don't sync"
+        if items:
+            import ignore_picker
+            text = ignore_picker.as_text(items)
+            if any(i.line for i in items):
+                if messagebox.askyesno("Don't sync - Drive Sync", text, parent=self.root):
+                    self.app.add_ignore_rules(items)
+            else:
+                messagebox.showinfo("Don't sync - Drive Sync", text, parent=self.root)
         self.root.after(self.POLL_VISIBLE_MS if self.built else self.POLL_HIDDEN_MS, self.poll)

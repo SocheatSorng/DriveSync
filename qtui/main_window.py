@@ -17,6 +17,7 @@ from qtui import style
 from qtui.activity_tab import ActivityTab
 from qtui.folders_tab import FoldersTab
 from qtui.header import Header
+from qtui.ignore_dialog import IgnoreDialog
 from qtui.settings_tab import SettingsTab
 from qtui.space_tab import SpaceTab
 from qtui.widgets import safe
@@ -32,6 +33,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.app = app
         self.hidden_notice_shown = False
+        self.asking_ignore = False
         self.setWindowTitle("Drive Sync")
         self.resize(820, 560)
         self.setMinimumSize(680, 460)
@@ -147,4 +149,16 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
             self.show_window()
+        if not self.asking_ignore:
+            items = self.app.take_ignore_requests()   # picked with Explorer's "Don't sync"
+            if items:
+                self.ask_ignore(items)
         self.timer.setInterval(self.POLL_VISIBLE_MS if self.isVisible() else self.POLL_HIDDEN_MS)
+
+    def ask_ignore(self, items: list) -> None:
+        self.asking_ignore = True    # the window's own event loop keeps polling meanwhile
+        try:
+            if IgnoreDialog.ask(items, self if self.isVisible() else None):
+                self.app.add_ignore_rules(items)
+        finally:
+            self.asking_ignore = False

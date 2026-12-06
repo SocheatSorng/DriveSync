@@ -112,6 +112,27 @@ def plan(paths: list[str], folders: list[tuple[str, list[str]]]) -> list[Item]:
     return items
 
 
+DRIVE_NOTE = ("Copies already on Google Drive stay there - nothing is deleted. Edit or remove a "
+              "line in the .driveignore file to sync it again.")
+
+
+def summary(items: list[Item]) -> str:
+    n = sum(1 for i in items if i.line)
+    if not n:
+        return "Nothing to add."
+    return f"Stop syncing {n} item{'s' if n != 1 else ''}? Each gets a line in the .driveignore file next to it."
+
+
+def as_text(items: list[Item]) -> str:
+    """The whole question as plain text (the classic Tk window's message box)."""
+    rows = [f"{os.path.basename(i.path) or i.path}:  " + (f"adds {i.line}" if i.line else i.reason or "")
+            for i in items[:30]]
+    if len(items) > 30:
+        rows.append(f"... and {len(items) - 30} more")
+    text = summary(items) + "\n\n" + "\n".join(rows)
+    return text + ("\n\n" + DRIVE_NOTE if any(i.line for i in items) else "")
+
+
 def apply(items: list[Item]) -> int:
     """Add the lines to their .driveignore files (made if missing). Existing lines are kept as they
     are; each file is replaced in one step, so it's never half-written. Returns lines added."""

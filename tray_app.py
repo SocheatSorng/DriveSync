@@ -28,6 +28,7 @@ from PIL import Image
 import accounts
 import activity
 import browsers
+import ignore_picker
 import logo
 import logs
 import metered
@@ -47,6 +48,7 @@ LOG_PATH = APP_DIR / "logs" / "drive_sync.log"
 UPDATE_STATE = APP_DIR / "update.json"
 RUN_MARKER = logs.RunMarker(APP_DIR / "logs" / "running")
 SHOW_FLAG = APP_DIR / ".show"
+IGNORE_REQUESTS = APP_DIR / "ignore-requests"   # paths picked with Explorer's "Don't sync" (ignore_picker)
 ICO_PATH = RESOURCE_DIR / "assets" / "drivesync.ico"
 STARTUP_LNK = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/Drive Sync.lnk"
 WINDIR = Path(os.environ.get("WINDIR", r"C:\Windows"))
@@ -382,6 +384,29 @@ class App:
                 self.stopping.wait(FRAME_SECONDS)
             else:
                 self.anim_wake.wait(0.5)
+
+    # -- "Don't sync" from Explorer's right-click menu (ignore_picker) ----------------------------
+    def take_ignore_requests(self) -> list | None:
+        """Items picked with Explorer's "Don't sync", checked, once a multi-select has all arrived."""
+        paths = ignore_picker.take_requests(IGNORE_REQUESTS)
+        if not paths:
+            return None
+        folders = [(f["local"], list(DEFAULT_EXCLUDES) + list(f.get("exclude", [])))
+                   for f in self.cfg.get("folders", []) if f.get("local")]
+        return ignore_picker.plan(paths, folders)
+
+    def add_ignore_rules(self, items: list) -> int:
+        """Write the confirmed lines; the watcher sees the changed .driveignore files and syncs."""
+        try:
+            n = ignore_picker.apply(items)
+        except OSError as e:
+            log.error("Couldn't add to .driveignore: %s", e)
+            self.ui.put(("error", f"Couldn't add to the .driveignore file: {e}"))
+            return 0
+        for i in items:
+            if i.line:
+                log.info("Not syncing     %s  (added %s to %s)", i.path, i.line, i.rule_file)
+        return n
 
     def notify(self, msg: str) -> None:
         try:
@@ -1433,10 +1458,22 @@ def main() -> int:
     ap.add_argument("--hidden", action="store_true", help="Start in the system tray without opening the window")
     ap.add_argument("--remove-data", action="store_true",
                     help="Sign out of Google and delete settings, logins and sync history, then exit (uninstall)")
+    ap.add_argument("--ignore", nargs="+", metavar="PATH",
+                    help="Don't sync these (Explorer's right-click menu): asks, then adds them to .driveignore")
     args = ap.parse_args()
     if args.remove_data:
         remove_data()
         return 0
+
+    if args.ignore:
+        # Explorer starts one copy per picked item: each leaves its path for the running copy, which
+        # asks once for all of them. This copy may show that window in front of Explorer.
+        try:
+            ignore_picker.add_request(IGNORE_REQUESTS, args.ignore)
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)   # ASFW_ANY
+        except OSError:
+            return 1
+        args.hidden = True           # not running yet: start in the tray and ask from there
 
     if not single_instance():
         if not args.hidden:

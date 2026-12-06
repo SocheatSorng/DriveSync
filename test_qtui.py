@@ -42,6 +42,7 @@ def fake_app(**kw):
     app.cfg = {"appearance": "System"}
     app.ui = queue.Queue()
     app.show_flag = Path(tempfile.gettempdir()) / "ds-test-never-there.show"
+    app.take_ignore_requests.return_value = None    # nothing picked in Explorer
     app.activity.load.return_value = []
     app.last_check = None
     for k, v in kw.items():
