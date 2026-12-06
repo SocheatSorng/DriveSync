@@ -403,9 +403,16 @@ class App:
             log.error("Couldn't add to .driveignore: %s", e)
             self.ui.put(("error", f"Couldn't add to the .driveignore file: {e}"))
             return 0
+        left = ignore_picker.still_synced(items)
         for i in items:
-            if i.line:
+            if i.line and i not in left:
                 log.info("Not syncing     %s  (added %s to %s)", i.path, i.line, i.rule_file)
+        for i in left:
+            log.warning("Still syncing   %s  (its folder changed, or its .driveignore is full)", i.path)
+        if left:
+            names = ", ".join(os.path.basename(i.path) for i in left[:5]) + (" ..." if len(left) > 5 else "")
+            self.ui.put(("error", f"{len(left)} item(s) will still sync - its folder changed or its "
+                                  f".driveignore holds too many lines: {names}"))
         return n
 
     def notify(self, msg: str) -> None:

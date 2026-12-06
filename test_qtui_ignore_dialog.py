@@ -101,7 +101,7 @@ class StartTests(unittest.TestCase):
                 self.assertEqual(tray_app.main(), 0)
             app_cls.assert_not_called()
             self.assertFalse((Path(d) / ".show").exists())          # doesn't pop the main window up
-            self.assertEqual(ip.take_requests(box, quiet=0, now=lambda: 1e12), ["D:\\EBC\\a b.txt"])
+            self.assertEqual(ip.take_requests(box, quiet=0), ["D:\\EBC\\a b.txt"])
 
     def test_first_copy_starts_in_the_tray(self):
         import tray_app

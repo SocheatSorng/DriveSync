@@ -151,6 +151,80 @@ class ApplyTests(Base):
         self.assertFalse((self.root / IGNORE_FILE).exists())
 
 
+class ReviewFixTests(Base):
+    """Security review findings."""
+
+    def test_unicode_line_breaks_in_names_stay_one_rule(self):
+        # NTFS allows U+2028 / U+2029 / U+0085 in names; splitting on them made "/a" + "!b" (re-include).
+        for sep in ("\u2028", "\u2029", "\x85"):
+            with self.subTest(sep=repr(sep)):
+                name = f"a{sep}!b"
+                victim = self.make("a")
+                odd = self.make(name)
+                ip.apply(ip.plan([odd], self.folders))
+                r = IgnoreRules(self.root)
+                self.assertTrue(r.ignored(name))
+                self.assertFalse(r.ignored("a"), "a sibling must not be ignored")
+                self.assertFalse(r.ignored("x/b"))
+                os.remove(odd)
+                os.remove(victim)
+                (self.root / IGNORE_FILE).unlink()
+
+    def test_request_paths_keep_odd_characters(self):
+        box = Path(self.tmp.name) / "box"
+        p = "D:\\x\u2028y\u00a0"
+        ip.add_request(box, [p], now=lambda: 1.0)
+        self.assertEqual(ip.take_requests(box, now=lambda: 100.0), [p])
+
+    def test_future_or_stale_requests_never_block(self):
+        box = Path(self.tmp.name) / "box"
+        box.mkdir()
+        (box / "9999999999.000-1-x.req").write_text("D:\\future", encoding="utf-8")
+        ip.add_request(box, ["D:\\now"], now=lambda: 1000.0)
+        got = ip.take_requests(box, now=lambda: 1000.0 + ip.QUIET_SECONDS + 1)
+        self.assertEqual(got, ["D:\\now"])
+        self.assertEqual(list(box.iterdir()), [])
+        ip.add_request(box, ["D:\\old"], now=lambda: 1000.0)
+        self.assertIsNone(ip.take_requests(box, now=lambda: 1000.0 + ip.MAX_REQUEST_AGE + 1))
+        self.assertEqual(list(box.iterdir()), [])
+
+    def test_line_beyond_the_rule_cap_is_reported(self):
+        from ignore_rules import MAX_RULES
+        (self.root / IGNORE_FILE).write_text("".join(f"r{i}\n" for i in range(MAX_RULES)), encoding="utf-8")
+        items = ip.plan([self.make("secret.txt")], self.folders)
+        ip.apply(items)
+        self.assertEqual([i.path for i in ip.still_synced(items)], [items[0].path])
+
+    def test_folder_swapped_for_a_junction_is_not_written(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        items = ip.plan([self.make("proj/a.txt")], self.folders)
+        import shutil as sh
+        sh.rmtree(self.root / "proj")
+        if subprocess.run(["cmd", "/c", "mklink", "/J", str(self.root / "proj"), str(outside)],
+                          capture_output=True).returncode != 0:
+            self.skipTest("can't make a junction here")
+        self.assertEqual(ip.apply(items), 0)
+        self.assertFalse((outside / IGNORE_FILE).exists())
+        self.assertEqual(ip.still_synced(items), items)
+
+    def test_app_tells_the_user_what_still_syncs(self):
+        from unittest import mock
+
+        import tray_app
+        from ignore_rules import MAX_RULES
+        (self.root / IGNORE_FILE).write_text("".join(f"r{i}\n" for i in range(MAX_RULES)), encoding="utf-8")
+        items = ip.plan([self.make("secret.txt"), self.make("sub/ok.txt")], self.folders)
+        app = tray_app.App.__new__(tray_app.App)
+        app.ui = mock.Mock()
+        self.assertEqual(app.add_ignore_rules(items), 2)
+        kind, msg = app.ui.put.call_args.args[0]
+        self.assertEqual(kind, "error")
+        self.assertIn("1 item(s) will still sync", msg)
+        self.assertIn("secret.txt", msg)
+        self.assertNotIn("ok.txt", msg)
+
+
 class RequestTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

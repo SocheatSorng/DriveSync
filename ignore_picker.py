@@ -34,12 +34,19 @@ INSIDE_PICKED = "Inside a folder you picked"
 MISSING = "Not found - it may have been moved or deleted"
 
 
+MAX_REQUEST_AGE = 3600   # an unanswered request older than this (or dated in the future) is dropped
+ODD_NAME = "Its name has a line break in it - add it to .driveignore by hand"
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
 @dataclass
 class Item:
     path: str                       # as picked
     rule_file: Path | None = None   # the .driveignore that gets the line
     line: str | None = None         # None: nothing is added (see reason)
     reason: str | None = None
+    root: str | None = None         # the synced folder it's in
+    is_dir: bool = False
 
 
 def rule_line(name: str, is_dir: bool) -> str:
@@ -94,6 +101,9 @@ def plan(paths: list[str], folders: list[tuple[str, list[str]]]) -> list[Item]:
         if os.path.basename(item.path).casefold() == IGNORE_FILE:
             item.reason = RULES_FILE
             continue
+        if "\n" in item.path or "\r" in item.path:
+            item.reason = ODD_NAME
+            continue
         if not os.path.lexists(item.path):
             item.reason = MISSING
             continue
@@ -105,6 +115,7 @@ def plan(paths: list[str], folders: list[tuple[str, list[str]]]) -> list[Item]:
             continue
         item.rule_file = Path(os.path.dirname(item.path)) / IGNORE_FILE
         item.line = rule_line(os.path.basename(item.path), is_dir)
+        item.root, item.is_dir = root, is_dir
         if is_dir:
             picked_dirs.append(os.path.normcase(item.path) + os.sep)
     for item in items:                      # picking a folder covers what's inside it
@@ -134,12 +145,56 @@ def as_text(items: list[Item]) -> str:
     return text + ("\n\n" + DRIVE_NOTE if any(i.line for i in items) else "")
 
 
+def _reparse(path: str) -> bool:
+    try:
+        return bool(os.lstat(path).st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    except (OSError, AttributeError):
+        return False
+
+
+def _still_inside(item: Item) -> bool:
+    """Is the item's folder still really inside its synced folder (checked again when writing: a
+    folder on the way may have been swapped for a junction or link while the window was open)?"""
+    if not item.root or not item.rule_file:
+        return False
+    folder = str(item.rule_file.parent)
+    real_root = os.path.normcase(os.path.realpath(item.root))
+    real = os.path.normcase(os.path.realpath(folder))
+    if not (real == real_root or real.startswith(real_root.rstrip(os.sep) + os.sep)):
+        return False
+    cur = folder
+    while os.path.normcase(cur) != os.path.normcase(item.root):   # no links between the root and it
+        if _reparse(cur):
+            return False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    return True
+
+
+def still_synced(items: list[Item]) -> list[Item]:
+    """Items meant to get a line that the rules (read afresh) still don't skip: not written (see
+    _still_inside), or beyond what a .driveignore may hold (ignore_rules.MAX_RULES)."""
+    out, rules = [], {}
+    for item in items:
+        if not item.line:
+            continue
+        ok = False
+        if item.root and _still_inside(item):
+            r = rules.setdefault(item.root, IgnoreRules(item.root))
+            ok = r.ignored(os.path.relpath(item.path, item.root).replace(os.sep, "/"), item.is_dir)
+        if not ok:
+            out.append(item)
+    return out
+
+
 def apply(items: list[Item]) -> int:
     """Add the lines to their .driveignore files (made if missing). Existing lines are kept as they
     are; each file is replaced in one step, so it's never half-written. Returns lines added."""
     by_file: dict[Path, list[str]] = {}
     for item in items:
-        if item.line and item.rule_file:
+        if item.line and item.rule_file and _still_inside(item):
             by_file.setdefault(item.rule_file, []).append(item.line)
     added = 0
     for path, lines in by_file.items():
@@ -189,20 +244,27 @@ def take_requests(box: Path, quiet: float = QUIET_SECONDS, now=time.time) -> lis
     if not files:
         return None
 
+    t = now()
+
     def made(p: Path) -> float:
         try:
             return float(p.name.split("-", 1)[0])
         except ValueError:
             return 0.0
 
-    if now() - max(made(p) for p in files) < quiet:
+    def usable(p: Path) -> bool:     # a clock set back (or a stray file) must not block every later pick
+        return t - MAX_REQUEST_AGE <= made(p) <= t + 5
+
+    fresh = [p for p in files if usable(p)]
+    if fresh and t - max(made(p) for p in fresh) < quiet:
         return None
     paths: dict[str, str] = {}
     for p in sorted(files, key=made):
         try:
-            if p.stat().st_size <= MAX_PATH_CHARS * 4:
-                for line in p.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
+            if usable(p) and p.stat().st_size <= MAX_PATH_CHARS * 4:
+                # \n only: a path may contain U+2028 and the like, and end in a no-break space.
+                for line in p.read_text(encoding="utf-8").split("\n"):
+                    line = line.removesuffix("\r")
                     if line and len(line) <= MAX_PATH_CHARS and "\0" not in line:
                         paths.setdefault(os.path.normcase(line), line)
         except (OSError, UnicodeDecodeError):

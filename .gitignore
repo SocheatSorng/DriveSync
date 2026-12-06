@@ -27,3 +27,6 @@ dist/
 *.spec
 !DriveSync.spec
 .ruff_cache/
+
+# --- UI harness screenshots ---
+tools/ui-harness/out/

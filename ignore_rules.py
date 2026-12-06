@@ -155,7 +155,10 @@ class _Rule:
 
 def parse(text: str, where: str = IGNORE_FILE) -> list[_Rule]:
     rules, dropped = [], 0
-    for line in text.lstrip("﻿").splitlines():
+    # Lines end at \n only (as in Git): splitlines() also breaks at U+2028, U+0085..., which file names
+    # may contain - a picked name like "a<U+2028>!.env" would have become the rules "/a" and "!.env".
+    for line in text.lstrip("﻿").split("\n"):
+        line = line.removesuffix("\r")
         if not line or line.startswith("#"):
             continue
         if len(line) > MAX_LINE or len(rules) >= MAX_RULES:
