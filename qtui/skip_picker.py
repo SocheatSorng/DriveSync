@@ -25,9 +25,11 @@ from PySide6.QtWidgets import (
 
 from qtui import style
 from qtui.widgets import button, label
-from skip_model import COMMON, INHERITED, ONLY_DRIVE, PARTIAL, SkipModel, split_patterns
+from skip_model import COMMON, INHERITED, OFF, ON, ONLY_DRIVE, PARTIAL, SkipModel, split_patterns
 
 ROW = Qt.ItemDataRole.UserRole      # a row's (rel, is folder, only on Drive); notes have none
+CS = Qt.CheckState
+STATE = {ON: CS.Checked, OFF: CS.Unchecked, PARTIAL: CS.PartiallyChecked, INHERITED: CS.Checked}
 
 
 class _Results(QObject):
@@ -68,13 +70,6 @@ class SkipPickerDialog(QDialog):
         heading = label(f"In {where_text}", "name", wrap=True)
         heading.setContentsMargins(0, 10, 0, 0)
         lay.addWidget(heading)
-        help_text = ("Click a file or folder to skip it (and everything in it). Skipped items aren't synced either "
-                     "way and are left alone on both sides.")
-        if drive_list:
-            help_text += f" Items marked “{ONLY_DRIVE}” are never downloaded to this PC if you skip them."
-        help_text += (f"  {INHERITED} = skipped by a rule above or a skipped folder.  "
-                      f"{PARTIAL} = some items inside are skipped.")
-        lay.addWidget(label(help_text, "muted", wrap=True))
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setColumnCount(2)              # the name, then "N skipped inside" (kept apart from it)
@@ -85,6 +80,13 @@ class SkipPickerDialog(QDialog):
         self.tree.itemExpanded.connect(self._on_expand)
         self.tree.itemClicked.connect(self._on_click)
         lay.addWidget(self.tree, 1)
+        # How it works, under the list (so the list starts right below its heading).
+        help_text = ("Click a file or folder to skip it (and everything in it). Skipped items aren't synced either "
+                     "way and are left alone on both sides. A greyed tick: skipped by a rule above or a skipped "
+                     "folder. A box with a square in it: some items inside are skipped.")
+        if drive_list:
+            help_text += f" Items marked “{ONLY_DRIVE}” are never downloaded to this PC if you skip them."
+        lay.addWidget(label(help_text, "muted", wrap=True))
         self.other_lbl = label("", "muted", wrap=True)
         lay.addWidget(self.other_lbl)
         bottom = QHBoxLayout()
@@ -118,6 +120,9 @@ class SkipPickerDialog(QDialog):
     def _add_row(self, parent: QTreeWidgetItem, rel: str, is_dir: bool, only_drive: bool) -> QTreeWidgetItem:
         item = QTreeWidgetItem([rel.rsplit("/", 1)[-1]])
         item.setData(0, ROW, (rel, is_dir, only_drive))
+        # A real tick box, drawn like the ones above - but a click goes through toggle(), not Qt.
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(0, CS.Unchecked)
         if is_dir:
             item.addChild(QTreeWidgetItem(["…"]))       # placeholder so it can be opened
         parent.addChild(item)
@@ -232,8 +237,12 @@ class SkipPickerDialog(QDialog):
                 if not data:
                     continue
                 rel, is_dir, only_drive = data
-                text, kind = self.model.row_text(rel, is_dir, only_drive)
-                item.setText(0, text)
+                box = self.model.box(rel, is_dir)
+                item.setText(0, self.model.row_label(rel, is_dir, only_drive))
+                item.setCheckState(0, STATE[box])
+                # Skipped by a rule or a ticked folder: a greyed tick that can't be changed (it still opens).
+                item.setDisabled(box == INHERITED)
+                kind = "inherited" if box == INHERITED else "drive" if only_drive else None
                 n = self.model.skipped_inside(rel) if is_dir else 0
                 item.setText(1, f"{n} skipped inside" if n else "")
                 item.setForeground(1, QBrush(grey))

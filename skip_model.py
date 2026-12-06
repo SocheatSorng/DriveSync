@@ -236,18 +236,27 @@ class SkipModel:
         (self.paths.discard if p in self.paths else self.paths.add)(p)
         return True
 
-    def row_text(self, rel: str, is_dir: bool, only_drive: bool) -> tuple[str, str | None]:
-        """(text, kind) of a tree row; kind "inherited" (greyed), "drive" (only on Drive) or None."""
-        name = rel.rsplit("/", 1)[-1]
-        icon = "📁" if is_dir else "📄"
-        suffix = f"   ·  {ONLY_DRIVE}" if only_drive else ""
+    def box(self, rel: str, is_dir: bool) -> str:
+        """A tree row's tick: ON, OFF, INHERITED (skipped by a rule or a ticked folder above) or
+        PARTIAL (a folder with ticked items inside)."""
         if self.inherited(rel):
-            return f"{INHERITED}  {icon}  {name}{suffix}", "inherited"
+            return INHERITED
         if pattern_for(rel) in self.paths:
-            box = ON
-        else:
-            box = PARTIAL if is_dir and self.skipped_inside(rel) else OFF
-        return f"{box}  {icon}  {name}{suffix}", "drive" if only_drive else None
+            return ON
+        return PARTIAL if is_dir and self.skipped_inside(rel) else OFF
+
+    @staticmethod
+    def row_label(rel: str, is_dir: bool, only_drive: bool) -> str:
+        """A tree row's text without its tick: icon, name, and whether it's only on Drive."""
+        suffix = f"   ·  {ONLY_DRIVE}" if only_drive else ""
+        return f"{'📁' if is_dir else '📄'}  {rel.rsplit('/', 1)[-1]}{suffix}"
+
+    def row_text(self, rel: str, is_dir: bool, only_drive: bool) -> tuple[str, str | None]:
+        """(text, kind) of a tree row with its tick as a character (the Tk window); kind "inherited"
+        (greyed), "drive" (only on Drive) or None."""
+        box = self.box(rel, is_dir)
+        kind = "inherited" if box == INHERITED else "drive" if only_drive else None
+        return f"{box}  {self.row_label(rel, is_dir, only_drive)}", kind
 
     def skipped_inside(self, rel: str) -> int:
         """How many items ticked below this folder (0 if the folder itself is ticked)."""

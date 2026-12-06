@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 # The white tick drawn in checked boxes (inside the .exe when frozen).
 _RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 CHECK_IMAGE = (_RESOURCES / "assets" / "check.png").as_posix()
+PARTIAL_IMAGE = (_RESOURCES / "assets" / "partial.png").as_posix()   # a partly-ticked box (tree rows)
 
 THEMES = {
     "light": {
@@ -85,6 +86,11 @@ QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid $muted; bord
 QCheckBox::indicator:checked { background: $primary; border: 1px solid $primary; image: url($check); }
 QCheckBox::indicator:disabled { border-color: $border; }
 QCheckBox::indicator:checked:disabled { background: $track; border-color: $track; }
+QTreeView::indicator { width: 14px; height: 14px; border: 1px solid $muted; border-radius: 3px; background: $panel; }
+QTreeView::indicator:checked { background: $primary; border: 1px solid $primary; image: url($check); }
+QTreeView::indicator:indeterminate { background: $primary; border: 1px solid $primary; image: url($partial); }
+QTreeView::indicator:disabled { border-color: $border; }
+QTreeView::indicator:checked:disabled { background: $track; border-color: $track; }
 QLineEdit, QComboBox { background: $panel; border: 1px solid $border; border-radius: 8px; padding: 5px 10px; }
 QLineEdit:focus, QComboBox:focus { border: 1px solid $primary; }
 QComboBox::drop-down { border: none; width: 22px; }
@@ -128,7 +134,7 @@ def stylesheet(name: str) -> str:
     badges = {**{k: c for k, (_label, c) in ui_model.BADGES.items()}, "other": "#80868b"}
     rules += [f'QLabel[role="badge"][kind="{k}"] {{ background: {c}; }}' for k, c in badges.items()]
     fonts = ", ".join(f'"{f}"' for f in FONT_FAMILIES)
-    return QSS.substitute(THEMES[name], dots="\n".join(rules), check=CHECK_IMAGE, fonts=fonts)
+    return QSS.substitute(THEMES[name], dots="\n".join(rules), check=CHECK_IMAGE, partial=PARTIAL_IMAGE, fonts=fonts)
 
 
 def apply(qapp: QApplication, appearance: str) -> str:

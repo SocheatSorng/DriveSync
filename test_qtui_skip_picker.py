@@ -10,7 +10,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from skip_model import INHERITED, OFF, ON, SkipModel, pattern_for
+from skip_model import INHERITED, OFF, ON, PARTIAL, SkipModel, pattern_for
 
 try:
     from PySide6.QtWidgets import QApplication, QCheckBox
@@ -122,35 +122,65 @@ class QtSkipPickerTests(unittest.TestCase):
     def text(self, p, rel):
         return p.item_of[rel].text(0)
 
+    def box(self, p, rel):
+        """The row's tick box as the model's mark: a real check box, greyed out when inherited."""
+        from PySide6.QtCore import Qt
+        item = p.item_of[rel]
+        state = item.checkState(0)
+        if item.isDisabled():
+            self.assertEqual(state, Qt.CheckState.Checked)
+            return INHERITED
+        return {Qt.CheckState.Checked: ON, Qt.CheckState.Unchecked: OFF,
+                Qt.CheckState.PartiallyChecked: PARTIAL}[state]
+
     def test_reopens_with_saved_choices_and_toggles(self):
         p = self.picker(["node_modules", "Project/.venv", "*.psd"])
         common = {c.text().split("  ·  ")[0]: c for c in p.findChildren(QCheckBox)}
         self.assertTrue(common["node_modules"].isChecked())
         self.assertTrue(p.item_of["Project"].isExpanded())                 # opened to show the saved tick
-        self.assertTrue(self.text(p, "Project/.venv").startswith(ON))
+        self.assertEqual(self.box(p, "Project/.venv"), ON)
         self.assertEqual(p.other_lbl.text(), "Also skipping (typed): *.psd")
         p.toggle("Photos [2024]")
         p.toggle("Project/.venv")
         p.toggle("Project")
-        self.assertTrue(self.text(p, "Project/src").startswith(INHERITED))
+        self.assertEqual(self.box(p, "Project/src"), INHERITED)
         p.toggle("Project/src")                                            # can't change: inside a ticked folder
-        self.assertTrue(self.text(p, "Project/node_modules").startswith(INHERITED))
-        self.assertTrue(self.text(p, "Thumbs.db").startswith(INHERITED))
+        self.assertEqual(self.box(p, "Project/node_modules"), INHERITED)
+        self.assertEqual(self.box(p, "Thumbs.db"), INHERITED)
         p.done_btn.click()
         self.assertEqual(p.result, ["node_modules", "Photos [[]2024]", "Project", "*.psd"])
 
     def test_folder_with_skipped_items_inside_is_marked(self):
-        from skip_model import PARTIAL
         p = self.picker(["Project/.venv"])
         row = p.item_of["Project"]
         row.setExpanded(False)
-        self.assertTrue(row.text(0).startswith(PARTIAL))
-        self.assertNotIn("inside", row.text(0))                    # never read as part of the name
+        self.assertEqual(self.box(p, "Project"), PARTIAL)
+        self.assertEqual(row.text(0), "📁  Project")              # the name alone
         self.assertEqual(row.text(1), "1 skipped inside")          # its own grey column
-        self.assertTrue(any(PARTIAL in w.text() for w in p.findChildren(type(p.count_lbl))))  # explained
         p.toggle("Project/.venv")
-        self.assertTrue(row.text(0).startswith(OFF))
+        self.assertEqual(self.box(p, "Project"), OFF)
         self.assertEqual(row.text(1), "")
+
+    def test_boxes_are_real_check_boxes_the_user_cant_flip_directly(self):
+        from PySide6.QtCore import Qt
+        p = self.picker([])
+        for rel in ("Project", "Thumbs.db", "Photos [2024]"):
+            item = p.item_of[rel]
+            self.assertFalse(item.flags() & Qt.ItemFlag.ItemIsUserCheckable, rel)   # a click goes through toggle()
+            self.assertNotIn(ON, item.text(0))
+            self.assertNotIn(OFF, item.text(0))
+        p._on_click(p.item_of["Project"], 0)
+        self.assertEqual(self.box(p, "Project"), ON)
+        self.assertEqual(self.box(p, "Project/src") if "Project/src" in p.item_of else INHERITED, INHERITED)
+
+    def test_help_text_is_below_the_tree(self):
+        p = self.picker([])
+        widgets = [p.layout().itemAt(i).widget() for i in range(p.layout().count())]
+        helps = [(i, w.text()) for i, w in enumerate(widgets)
+                 if isinstance(w, type(p.count_lbl)) and w.text().startswith("Click a file or folder")]
+        self.assertEqual(len(helps), 1)
+        self.assertGreater(helps[0][0], widgets.index(p.tree))
+        self.assertIn("some items inside are skipped", helps[0][1])
 
     def test_common_tick_boxes(self):
         p = self.picker([])
@@ -174,8 +204,8 @@ class QtSkipPickerTests(unittest.TestCase):
     def test_drive_only_items_show_and_can_be_skipped(self):
         p = self.picker([], drive_list=fake_drive_list())
         top = [p.tree.topLevelItem(i).text(0) for i in range(p.tree.topLevelItemCount())]
-        self.assertIn(f"{OFF}  📁  Big Drive Only   ·  only on Google Drive", top)
-        self.assertIn(f"{OFF}  📄  report.pdf   ·  only on Google Drive", top)
+        self.assertIn("📁  Big Drive Only   ·  only on Google Drive", top)
+        self.assertIn("📄  report.pdf   ·  only on Google Drive", top)
         self.assertEqual(sum("Project" in t for t in top), 1)              # on both sides: listed once
         p.expand("Big Drive Only")
         self.assertIn("clip.mp4", self.text(p, "Big Drive Only/clip.mp4"))
@@ -192,7 +222,7 @@ class QtSkipPickerTests(unittest.TestCase):
 
     def test_reopening_ticks_saved_drive_only_items(self):
         p = self.picker(["Big Drive Only", "*.psd"], drive_list=fake_drive_list())
-        self.assertTrue(self.text(p, "Big Drive Only").startswith(ON))
+        self.assertEqual(self.box(p, "Big Drive Only"), ON)
         p.done_btn.click()
         self.assertEqual(p.result, ["Big Drive Only", "*.psd"])
 
