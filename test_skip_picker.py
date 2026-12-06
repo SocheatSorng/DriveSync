@@ -139,6 +139,47 @@ class PickerTests(unittest.TestCase):
                          ["Project/.venv"])
 
 
+class SkippedInsideTests(unittest.TestCase):
+    """A closed folder says how many of the items ticked below it are skipped, so they're seen
+    without opening it."""
+
+    def model(self, patterns):
+        from skip_model import SkipModel
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for rel in ["Project/.venv/x.py", "Project/src/deep/a.txt", "Photos [2024]/a.jpg", "Other/b.txt"]:
+            (Path(tmp.name) / rel).parent.mkdir(parents=True, exist_ok=True)
+            (Path(tmp.name) / rel).write_text("x")
+        return SkipModel(tmp.name, patterns, [], False, None)
+
+    def text(self, m, rel):
+        return m.row_text(rel, True, False)[0]
+
+    def test_parents_show_how_many_are_skipped_inside(self):
+        m = self.model(["Project/.venv", "Project/src/deep/a.txt", "Photos [[]2024]/a.jpg"])
+        self.assertTrue(self.text(m, "Project").endswith("Project   ·  2 skipped inside"), self.text(m, "Project"))
+        self.assertTrue(self.text(m, "Project/src").endswith("·  1 skipped inside"))
+        self.assertTrue(self.text(m, "Photos [2024]").endswith("·  1 skipped inside"))
+        self.assertNotIn("inside", self.text(m, "Other"))
+        self.assertNotIn("inside", self.text(m, "Project/.venv"))          # the ticked one itself
+
+    def test_count_follows_ticks_and_is_dropped_when_the_folder_is_ticked(self):
+        m = self.model([])
+        self.assertNotIn("inside", self.text(m, "Project"))
+        m.toggle("Project/.venv")
+        self.assertIn("1 skipped inside", self.text(m, "Project"))
+        m.toggle("Project")                    # the whole folder: its box says it all
+        self.assertTrue(self.text(m, "Project").startswith("☑"))
+        self.assertNotIn("inside", self.text(m, "Project"))
+        m.toggle("Project")
+        m.toggle("Project/.venv")
+        self.assertNotIn("inside", self.text(m, "Project"))
+
+    def test_a_similar_name_is_not_inside(self):
+        m = self.model(["Project/.venv"])
+        self.assertNotIn("inside", self.text(m, "Proj"))
+
+
 class PathDrive(TwoWayFakeDrive):
     def find_folder(self, name, parent):
         return next((i["id"] for i in self.list_children(parent)

@@ -242,7 +242,15 @@ class SkipModel:
         suffix = f"   ·  {ONLY_DRIVE}" if only_drive else ""
         if self.inherited(rel):
             return f"{INHERITED}  {icon}  {name}{suffix}", "inherited"
-        box = ON if pattern_for(rel) in self.paths else OFF
+        mine = pattern_for(rel)
+        if mine in self.paths:
+            box = ON
+        else:
+            box = OFF
+            if is_dir:      # so a closed folder shows that something in it is skipped
+                n = sum(1 for p in self.paths if p.startswith(mine + "/"))
+                if n:
+                    suffix = f"   ·  {n} skipped inside" + suffix
         return f"{box}  {icon}  {name}{suffix}", "drive" if only_drive else None
 
     # ------------------------------------------------------------- result
