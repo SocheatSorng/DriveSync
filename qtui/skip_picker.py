@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from qtui import style
 from qtui.widgets import button, label
-from skip_model import COMMON, INHERITED, ONLY_DRIVE, SkipModel, split_patterns
+from skip_model import COMMON, INHERITED, ONLY_DRIVE, PARTIAL, SkipModel, split_patterns
 
 ROW = Qt.ItemDataRole.UserRole      # a row's (rel, is folder, only on Drive); notes have none
 
@@ -71,10 +72,16 @@ class SkipPickerDialog(QDialog):
                      "way and are left alone on both sides.")
         if drive_list:
             help_text += f" Items marked “{ONLY_DRIVE}” are never downloaded to this PC if you skip them."
-        help_text += f"  {INHERITED} = skipped by a rule above or a skipped folder."
+        help_text += (f"  {INHERITED} = skipped by a rule above or a skipped folder.  "
+                      f"{PARTIAL} = some items inside are skipped.")
         lay.addWidget(label(help_text, "muted", wrap=True))
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
+        self.tree.setColumnCount(2)              # the name, then "N skipped inside" (kept apart from it)
+        head = self.tree.header()
+        head.setStretchLastSection(False)
+        head.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        head.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.itemExpanded.connect(self._on_expand)
         self.tree.itemClicked.connect(self._on_click)
         lay.addWidget(self.tree, 1)
@@ -227,6 +234,10 @@ class SkipPickerDialog(QDialog):
                 rel, is_dir, only_drive = data
                 text, kind = self.model.row_text(rel, is_dir, only_drive)
                 item.setText(0, text)
+                n = self.model.skipped_inside(rel) if is_dir else 0
+                item.setText(1, f"{n} skipped inside" if n else "")
+                item.setForeground(1, QBrush(grey))
+                item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if kind == "inherited":
                     item.setForeground(0, QBrush(grey))
                 elif kind == "drive":

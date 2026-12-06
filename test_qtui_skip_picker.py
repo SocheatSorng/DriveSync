@@ -139,6 +139,19 @@ class QtSkipPickerTests(unittest.TestCase):
         p.done_btn.click()
         self.assertEqual(p.result, ["node_modules", "Photos [[]2024]", "Project", "*.psd"])
 
+    def test_folder_with_skipped_items_inside_is_marked(self):
+        from skip_model import PARTIAL
+        p = self.picker(["Project/.venv"])
+        row = p.item_of["Project"]
+        row.setExpanded(False)
+        self.assertTrue(row.text(0).startswith(PARTIAL))
+        self.assertNotIn("inside", row.text(0))                    # never read as part of the name
+        self.assertEqual(row.text(1), "1 skipped inside")          # its own grey column
+        self.assertTrue(any(PARTIAL in w.text() for w in p.findChildren(type(p.count_lbl))))  # explained
+        p.toggle("Project/.venv")
+        self.assertTrue(row.text(0).startswith(OFF))
+        self.assertEqual(row.text(1), "")
+
     def test_common_tick_boxes(self):
         p = self.picker([])
         common = {c.text().split("  ·  ")[0]: c for c in p.findChildren(QCheckBox)}

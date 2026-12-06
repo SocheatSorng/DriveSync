@@ -29,6 +29,7 @@ from skip_model import (  # noqa: E402, F401
     OFF,
     ON,
     ONLY_DRIVE,
+    PARTIAL,
     describe,
     drive_lister,
     is_rule,
@@ -110,7 +111,8 @@ class SkipPicker(ctk.CTkToplevel):
                     "either way and are left alone on both sides."
         if drive_list:
             help_text += f" Items marked “{ONLY_DRIVE}” are never downloaded to this PC if you skip them."
-        help_text += f"  {INHERITED} = skipped by a rule above or a skipped folder."
+        help_text += (f"  {INHERITED} = skipped by a rule above or a skipped folder.  "
+                      f"{PARTIAL} = some items inside are skipped.")
         ctk.CTkLabel(self, text=help_text, font=font(12), text_color=MUTED, anchor="w", justify="left",
                      wraplength=560).pack(fill="x", padx=18)
         self.other_lbl = ctk.CTkLabel(self, text="", font=font(12), text_color=MUTED, anchor="w",
@@ -360,7 +362,14 @@ class SkipPicker(ctk.CTkToplevel):
                 if self._inherited(rel):
                     box, tags = INHERITED, ("inherited",)
                 else:
-                    box, tags = (ON if pattern_for(rel) in self.paths else OFF), (("drive",) if only_drive else ())
+                    mine = pattern_for(rel)
+                    if mine in self.paths:
+                        box = ON
+                    elif is_dir and any(p.startswith(mine + "/") for p in self.paths):
+                        box = PARTIAL                           # something inside is skipped
+                    else:
+                        box = OFF
+                    tags = ("drive",) if only_drive else ()
                 self.tree.item(item, text=f"{box}  {icon}  {name}{suffix}", tags=tags)
                 if item in self.loaded:
                     walk(item)

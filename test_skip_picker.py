@@ -104,6 +104,7 @@ class PickerTests(unittest.TestCase):
             venv = p.item_of["Project/.venv"]
             seen["revealed"] = p.tree.item(p.item_of["Project"], "open")
             seen["venv_text"] = p.tree.item(venv, "text")
+            seen["project_text"] = p.tree.item(p.item_of["Project"], "text")   # .venv ticked inside
             p.toggle(p.item_of["Photos [2024]"])                      # tick
             p.toggle(p.item_of["Project/.venv"])                      # untick
             p.toggle(p.item_of["Project"])                            # tick the parent...
@@ -118,6 +119,7 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(seen["other"], ["*.psd"])
         self.assertTrue(seen["revealed"])
         self.assertTrue(seen["venv_text"].startswith("☑"))
+        self.assertTrue(seen["project_text"].startswith("⏹"))
         self.assertTrue(seen["src_text"].startswith("▣"))            # inside a ticked folder
         self.assertTrue(seen["nm_text"].startswith("▣"))             # skipped by the node_modules rule
         self.assertTrue(seen["thumbs_text"].startswith("▣"))         # built-in junk
@@ -140,8 +142,8 @@ class PickerTests(unittest.TestCase):
 
 
 class SkippedInsideTests(unittest.TestCase):
-    """A closed folder says how many of the items ticked below it are skipped, so they're seen
-    without opening it."""
+    """A folder with skipped items below it gets the partly-ticked box and says how many, so they're
+    seen without opening it (the count is kept apart from the name)."""
 
     def model(self, patterns):
         from skip_model import SkipModel
@@ -155,29 +157,36 @@ class SkippedInsideTests(unittest.TestCase):
     def text(self, m, rel):
         return m.row_text(rel, True, False)[0]
 
-    def test_parents_show_how_many_are_skipped_inside(self):
+    def test_parents_get_the_partly_ticked_box_and_a_count(self):
+        from skip_model import OFF, ON, PARTIAL
         m = self.model(["Project/.venv", "Project/src/deep/a.txt", "Photos [[]2024]/a.jpg"])
-        self.assertTrue(self.text(m, "Project").endswith("Project   ·  2 skipped inside"), self.text(m, "Project"))
-        self.assertTrue(self.text(m, "Project/src").endswith("·  1 skipped inside"))
-        self.assertTrue(self.text(m, "Photos [2024]").endswith("·  1 skipped inside"))
-        self.assertNotIn("inside", self.text(m, "Other"))
-        self.assertNotIn("inside", self.text(m, "Project/.venv"))          # the ticked one itself
+        self.assertEqual(self.text(m, "Project"), f"{PARTIAL}  📁  Project")      # nothing added to the name
+        self.assertEqual(m.skipped_inside("Project"), 2)
+        self.assertEqual(m.skipped_inside("Project/src"), 1)
+        self.assertEqual(m.skipped_inside("Photos [2024]"), 1)
+        self.assertTrue(self.text(m, "Project/src").startswith(PARTIAL))
+        self.assertTrue(self.text(m, "Other").startswith(OFF))
+        self.assertEqual(m.skipped_inside("Other"), 0)
+        self.assertTrue(self.text(m, "Project/.venv").startswith(ON))
+        self.assertEqual(m.skipped_inside("Project/.venv"), 0)                  # the ticked one itself
+        self.assertNotIn(PARTIAL, (OFF, ON))
 
     def test_count_follows_ticks_and_is_dropped_when_the_folder_is_ticked(self):
+        from skip_model import OFF, ON, PARTIAL
         m = self.model([])
-        self.assertNotIn("inside", self.text(m, "Project"))
+        self.assertTrue(self.text(m, "Project").startswith(OFF))
         m.toggle("Project/.venv")
-        self.assertIn("1 skipped inside", self.text(m, "Project"))
+        self.assertTrue(self.text(m, "Project").startswith(PARTIAL))
         m.toggle("Project")                    # the whole folder: its box says it all
-        self.assertTrue(self.text(m, "Project").startswith("☑"))
-        self.assertNotIn("inside", self.text(m, "Project"))
+        self.assertTrue(self.text(m, "Project").startswith(ON))
+        self.assertEqual(m.skipped_inside("Project"), 0)
         m.toggle("Project")
         m.toggle("Project/.venv")
-        self.assertNotIn("inside", self.text(m, "Project"))
+        self.assertTrue(self.text(m, "Project").startswith(OFF))
 
     def test_a_similar_name_is_not_inside(self):
         m = self.model(["Project/.venv"])
-        self.assertNotIn("inside", self.text(m, "Proj"))
+        self.assertEqual(m.skipped_inside("Proj"), 0)
 
 
 class PathDrive(TwoWayFakeDrive):

@@ -15,6 +15,7 @@ import threading
 
 MAX_ROWS = 1000          # entries shown per folder in the tree (the rest are summed up in one row)
 OFF, ON, INHERITED = "☐", "☑", "▣"
+PARTIAL = "⏹"     # a folder with skipped items inside (drawn like a partly-ticked box)
 ONLY_DRIVE = "only on Google Drive"
 
 # (pattern, what it is) - things people commonly don't want synced.
@@ -242,16 +243,18 @@ class SkipModel:
         suffix = f"   ·  {ONLY_DRIVE}" if only_drive else ""
         if self.inherited(rel):
             return f"{INHERITED}  {icon}  {name}{suffix}", "inherited"
-        mine = pattern_for(rel)
-        if mine in self.paths:
+        if pattern_for(rel) in self.paths:
             box = ON
         else:
-            box = OFF
-            if is_dir:      # so a closed folder shows that something in it is skipped
-                n = sum(1 for p in self.paths if p.startswith(mine + "/"))
-                if n:
-                    suffix = f"   ·  {n} skipped inside" + suffix
+            box = PARTIAL if is_dir and self.skipped_inside(rel) else OFF
         return f"{box}  {icon}  {name}{suffix}", "drive" if only_drive else None
+
+    def skipped_inside(self, rel: str) -> int:
+        """How many items ticked below this folder (0 if the folder itself is ticked)."""
+        mine = pattern_for(rel)
+        if mine in self.paths:
+            return 0
+        return sum(1 for p in self.paths if p.startswith(mine + "/"))
 
     # ------------------------------------------------------------- result
     def result_patterns(self) -> list[str]:
