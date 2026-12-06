@@ -207,5 +207,30 @@ class MatchesGitTests(unittest.TestCase):
                     self.assertEqual(rules.ignored(rel, (ours / rel).is_dir()), rel in git_ignored)
 
 
+class DocsTests(unittest.TestCase):
+    """The README's .driveignore section must match the code."""
+
+    def test_readme_examples_behave_as_described(self):
+        readme = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{IGNORE_FILE}`", readme)
+        example = readme.split("```gitignore\n", 1)[1].split("```", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            make(Path(d), {IGNORE_FILE: example, "build/keep.txt": ""})
+            r = IgnoreRules(d)
+            self.assertTrue(r.ignored("a/node_modules", True))
+            self.assertFalse(r.ignored("node_modules", False))     # folders only
+            self.assertTrue(r.ignored("x/y.log", False))
+            self.assertFalse(r.ignored("x/keep.log", False))
+            self.assertTrue(r.ignored("scratch.txt", False))
+            self.assertFalse(r.ignored("a/scratch.txt", False))
+            self.assertTrue(r.ignored("docs/a/b/drafts", True))
+            self.assertTrue(r.ignored("build/keep.txt", False))   # can't bring back inside build/
+
+    def test_engines_are_scanned_by_bandit(self):
+        root = Path(__file__).parent
+        for f in ("README.md", ".github/workflows/security.yml", ".pre-commit-config.yaml"):
+            self.assertIn("ignore_rules", (root / f).read_text(encoding="utf-8"), f)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -86,6 +86,28 @@ Closing the window keeps Drive Sync running in the **system tray**. Look in the 
 
 **Instant sync:** when you create, save, rename or delete something in a synced folder, that folder syncs a few seconds later. Drive Sync waits until the activity stops, so a file that's still being copied or saved isn't uploaded half-finished. Temporary files such as Word's `~$` lock files and `.tmp` files are ignored. As a safety net, Drive Sync also looks for missed changes on the **"Look for missed changes"** schedule. You can turn instant sync off in **Settings → Syncing**.
 
+**Skip files with a `.driveignore` (like `.gitignore`):** put a file named `.driveignore` in a synced folder, or in any folder inside it, to list what not to sync. It uses the same rules as a `.gitignore`:
+
+```gitignore
+# folders (a trailing / means folders only)
+node_modules/
+build/
+# file types, at any depth below this .driveignore
+*.log
+# ...except this one
+!keep.log
+# a leading / means only next to this .driveignore
+/scratch.txt
+# ** crosses folders
+docs/**/drafts
+```
+
+- A `.driveignore` applies to its own folder and everything inside it. Rules in a deeper `.driveignore` win, and within a file the last matching line wins. Matching ignores upper/lower case.
+- Nothing inside an ignored folder can be brought back with `!` (as in Git); use `build/*` with `!build/keep.txt` instead.
+- These rules add to the folder's skip patterns in **Edit folder**: something is skipped if either one skips it.
+- The `.driveignore` itself is synced, so your other PCs get the same rules. On a new PC it's downloaded before the rest of its folder, so ignored folders are never downloaded there.
+- Changing the rules never deletes anything. What's newly ignored stays as it is on this PC and on Drive; what's no longer ignored syncs at the next sync.
+
 **Only what changed is checked (two-way folders):** Drive Sync remembers where it stopped reading Google's list of changes, even when it's closed. At startup it asks Google what changed in the meantime, and compares every file's size and modified time on this PC with the last sync. That takes seconds even for tens of thousands of files, and nothing is read or sent. Then it syncs only the folders where something changed. Every file on both sides is still checked **once a week** as a safety net (**Settings → Syncing → Check every file on both sides**: once a day, once a week, once a month or never), when a folder is synced for the first time, when Google's change list loses its place, and when you press **Sync now**. That check asks Google about up to 50 folders per request, so a folder with thousands of subfolders takes minutes, not hours. Upload-only folders check every file each time.
 
 **Your changes don't wait for a check of every file:** a check of every file can take minutes on a big folder. If you change something meanwhile (on this PC or on Drive), the check stops between files, your change syncs a few seconds later, and the check then carries on where it was. Folders it already finished aren't looked at again. A file that is already being uploaded or downloaded finishes first.
@@ -138,7 +160,7 @@ Run the checks locally (first install uv with `pip install uv` or from <https://
 uv sync                                   # creates .venv with exactly what uv.lock says
 uv run ruff check .
 uv run python -m unittest -v
-uv run bandit -c pyproject.toml -r drive_sync.py tray_app.py gui.py accounts.py browsers.py watcher.py activity.py activity_view.py twoway.py progress.py downloader.py logo.py ui_host.py ui_model.py space_model.py skip_model.py space.py qtui
+uv run bandit -c pyproject.toml -r drive_sync.py tray_app.py gui.py accounts.py browsers.py watcher.py activity.py activity_view.py twoway.py progress.py downloader.py logo.py ui_host.py ui_model.py space_model.py skip_model.py space.py ignore_rules.py qtui
 uv run pip-audit -r requirements.txt --require-hashes --disable-pip
 uv run zizmor .github/workflows
 uv run pre-commit install                 # once per clone (needs a git repository)
