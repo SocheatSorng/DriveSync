@@ -79,6 +79,61 @@ class TwoWayIgnoreTests(Base):
         self.assertEqual(self.sync(), [("uploaded", IGNORE_FILE)])
 
 
+class ReviewFixTests(Base):
+    """Data-safety findings from the security review."""
+
+    def add_doc(self, folder, name):
+        self.drive.web_add(folder, name, "")
+        item = self.drive.items[self.drive.find(f"{folder}/{name}" if folder else name)]
+        item.pop("md5Checksum")
+        item["mimeType"] = "application/vnd.google-apps.document"
+
+    def test_rule_matching_the_shortcut_name_never_trashes_the_doc(self):
+        # Drive calls it "Lesson notes"; this PC calls it "Lesson notes.gdoc.url". A rule written for
+        # the PC name must hide the Doc on both sides, not make it look deleted on this PC.
+        self.start()
+        self.add_doc("Unit 1", "Lesson notes")
+        self.sync()
+        self.write(IGNORE_FILE, "*.gdoc.url\n")
+        self.sync()
+        self.assertIn("Unit 1/Lesson notes", self.drive.tree())
+        self.assertTrue((self.pc / "Unit 1/Lesson notes.gdoc.url").exists())
+
+    def test_folder_deleted_on_drive_keeps_ignored_local_files(self):
+        self.write(IGNORE_FILE, ".env\ndata/\n")
+        self.write("proj/a.txt", "a")
+        self.write("proj/.env", "secret")
+        self.write("proj/data/big.bin", "b")
+        self.sync()
+        self.drive.trash(self.drive.find("proj"))
+        self.sync()
+        self.assertTrue((self.pc / "proj/.env").exists())
+        self.assertTrue((self.pc / "proj/data/big.bin").exists())
+        self.assertFalse((self.pc / "proj/a.txt").exists())   # what was synced follows Drive
+
+    def test_folder_deleted_on_pc_keeps_ignored_drive_files(self):
+        self.write(IGNORE_FILE, "*.bak\n")
+        self.write("proj/a.txt", "a")
+        self.sync()
+        self.drive.web_add("proj", "x.bak", "only on Drive, never seen here")
+        import shutil
+        shutil.rmtree(self.pc / "proj")
+        self.sync()
+        self.assertIn("proj/x.bak", self.drive.tree())
+
+    def test_self_ignored_rules_file_keeps_quick_syncs_quick(self):
+        self.write(IGNORE_FILE, f"{IGNORE_FILE}\n")   # rules kept on this PC only
+        for u in range(3):
+            self.write(f"Unit {u}/f.txt", "x")
+        QuickBase.sync(self)
+        QuickBase.sync(self)                         # remembers the rules file's state
+        self.drive.take_changes()
+        self.write("new.txt", "n")
+        targets, ev = QuickBase.quick(self, scan=True)
+        self.assertEqual((targets, ev), ({""}, [("uploaded", "new.txt")]))
+        self.assertEqual(self.drive.listed, ["root"])   # not every folder below
+
+
 class QuickIgnoreTests(QuickBase):
     def test_removing_a_rule_rechecks_folders_below(self):
         self.write(IGNORE_FILE, "*.log\n")

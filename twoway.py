@@ -167,6 +167,9 @@ class TwoWaySyncer(StorageFullMixin):
         self.gone_links: list = []         # (rel, R) Google Docs whose shortcut was deleted on this PC
         self.links_known = False           # state saved by a version that puts Google Docs on this PC
         self._by_size: dict[int, list[str]] | None = None   # synced files by size (see _could_be_moved)
+        # Folder -> [size, modified time] of its .driveignore when that file skips itself (so it isn't
+        # in base); a change makes the next sync look again below that folder.
+        self.rule_sigs: dict[str, list[int]] = {}
         self.base: dict[str, dict] = self._load_base(migrate_from)
         self.can_move = self.can_move and bool(self.base)
         self.children: dict[str, set[str]] = defaultdict(set)
@@ -179,6 +182,8 @@ class TwoWaySyncer(StorageFullMixin):
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             if data.get("version") == STATE_VERSION and data.get("root") == self.root_id:
                 self.links_known = bool(data.get("links"))
+                rules = data.get("rules")
+                self.rule_sigs = rules if isinstance(rules, dict) else {}   # optional: older versions lack it
                 return data.get("base", {})
         except (OSError, ValueError):
             pass
@@ -196,7 +201,7 @@ class TwoWaySyncer(StorageFullMixin):
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"version": STATE_VERSION, "root": self.root_id, "links": self.links_known,
-                                   "base": self.base}),
+                                   "rules": self.rule_sigs, "base": self.base}),
                        encoding="utf-8")
         tmp.replace(self.state_path)
 
@@ -475,8 +480,11 @@ class TwoWaySyncer(StorageFullMixin):
             deep = deep or changed                  # new rules: look again at everything below
             local = {k: e for k, e in local.items() if k != done
                      and not self._excluded(e.name, _join(rel_dir, e.name), e.is_dir())}
+            # Matched by the name it has on this PC, like the PC side: matching Drive's name instead let
+            # a rule hide only one side (e.g. *.gdoc.url hid a Doc's shortcut, so the Doc looked deleted
+            # on this PC and went to Drive's trash).
             remote = {k: i for k, i in remote.items() if k != done
-                      and not self._excluded(i["name"], _join(rel_dir, i["name"]), i["mimeType"] == FOLDER_MIME)}
+                      and not self._excluded(_pc_name(i), _join(rel_dir, _pc_name(i)), i["mimeType"] == FOLDER_MIME)}
         except Exception as e:  # noqa: BLE001
             self._fail(rel_dir, "Couldn't read folder", e)
             return
@@ -520,17 +528,28 @@ class TwoWaySyncer(StorageFullMixin):
         if (L is not None and L.is_dir()) or (R is not None and R["mimeType"] == FOLDER_MIME) \
                 or (B is not None and B.get("t") != "f"):
             return False, None                        # a folder called .driveignore: just a folder
-        if L is None and R is None and B is None:
+        if L is None and R is None and B is None and rel_dir not in self.rule_sigs:
             return False, None
-        name = L.name if L is not None else _pc_name(R) if R is not None else known
+        name = L.name if L is not None else _pc_name(R) if R is not None else known or IGNORE_FILE
         rel = _join(rel_dir, name)
+        if self._excluded(name, rel):
+            # Skipped itself (kept on this PC only): it isn't synced, so it has no sync state to
+            # compare with - its (size, modified time) is remembered here instead.
+            now = list(_sig(Path(L.path)) or ()) if L is not None else None
+            if self.rule_sigs.get(rel_dir) == now:
+                return False, None
+            if now is None:
+                self.rule_sigs.pop(rel_dir, None)
+            else:
+                self.rule_sigs[rel_dir] = now
+            self.ignore.forget(rel_dir)
+            return True, None
+        self.rule_sigs.pop(rel_dir, None)
         local_same = (L is None) == (B is None) and (L is None or _sig(Path(L.path)) == (B["size"], B["mtime_ns"]))
         remote_same = (R is None) == (B is None) and (R is None or R.get("md5Checksum") == B.get("md5"))
         if local_same and remote_same:
             return False, None
         self.ignore.forget(rel_dir)
-        if self._excluded(name, rel):
-            return True, None                         # skipped itself: its rules still count
         if self.count_as_we_go and self.progress and L is not None:
             self.progress.add_total(1, (_sig(Path(L.path)) or (0, 0))[0])
         try:
@@ -616,9 +635,16 @@ class TwoWaySyncer(StorageFullMixin):
             self._forget(rel)                                 # gone on both sides
 
     def _local_has_new(self, path: Path, rel: str) -> bool:
-        """Anything in this PC folder that wasn't there (or was different) at the last sync?"""
+        """Anything in this PC folder that wasn't there (or was different) at the last sync?
+
+        Something a .driveignore skips counts too: it was never on Drive, so recycling the folder
+        because it was deleted on Drive would take files that exist nowhere else (e.g. a project's
+        .env). The folder is kept; its synced files still follow Drive one by one."""
         for dirpath, dirnames, filenames in os.walk(path):
             sub = Path(dirpath).relative_to(self.local_root).as_posix()
+            if any(self.ignore.ignored(f"{sub}/{d}", True) for d in dirnames) \
+                    or any(self.ignore.ignored(f"{sub}/{f}") for f in filenames):
+                return True
             dirnames[:] = [d for d in dirnames if not self._excluded(d, f"{sub}/{d}", True)]
             for d in dirnames:
                 if f"{sub}/{d}" not in self.base:
@@ -652,7 +678,10 @@ class TwoWaySyncer(StorageFullMixin):
                 nxt = {}
                 for item in items:
                     r = _join(level[item["_parent"]], _pc_name(item))
-                    if self._excluded(item["name"], r, item["mimeType"] == FOLDER_MIME):
+                    is_dir = item["mimeType"] == FOLDER_MIME
+                    if self.ignore.ignored(r, is_dir):
+                        return True     # skipped by a .driveignore, so never seen here: don't trash it
+                    if self._excluded(_pc_name(item), r, is_dir):
                         continue
                     if item["mimeType"] == FOLDER_MIME:
                         if r not in self.base:

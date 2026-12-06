@@ -156,6 +156,24 @@ class RuleTests(unittest.TestCase):
         self.assertFalse(r.ignored("x.log", False))
         self.assertTrue(r.ignored("x.txt", False))
 
+    def test_many_stars_cannot_hang(self):
+        # A regex for this backtracked for minutes on a long name; a .driveignore can come from Drive.
+        import time
+        r = self.rules("*a*a*a*a*a*a*a*a*a*a*ab\n**/**/**/**/**/**/**/**/x\n")
+        start = time.monotonic()
+        self.assertFalse(r.ignored("a" * 200, False))
+        self.assertFalse(r.ignored("/".join(["a"] * 60), False))
+        self.assertTrue(r.ignored("a" * 50 + "b", False))
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_huge_files_are_capped(self):
+        from ignore_rules import MAX_LINE, MAX_RULES
+        lines = [f"r{i}.txt" for i in range(MAX_RULES + 10)] + ["late.txt", "x" * (MAX_LINE + 1)]
+        r = self.rules("\n".join(lines) + "\n")
+        self.assertTrue(r.ignored("r0.txt", False))
+        self.assertFalse(r.ignored("late.txt", False))     # beyond the rule cap
+        self.assertFalse(r.ignored("x" * (MAX_LINE + 1), False))
+
     def test_unreadable_or_missing_root(self):
         r = IgnoreRules(self.root / "gone")
         self.assertFalse(r.ignored("x", False))
@@ -164,7 +182,7 @@ class RuleTests(unittest.TestCase):
 # Paths and rule files checked against Git itself.
 GIT_FILES = {
     IGNORE_FILE: "# top\n*.log\n!important.log\nbuild/\n/root-only.txt\ndocs/*.pdf\n"
-                 "**/tmp\ncache/*\n!cache/keep\nout/**\nfile?.dat\n[ab]*.md\n\\#lit\n",
+                 "**/tmp\ncache/*\n!cache/keep\nout/**\nfile?.dat\n[ab]*.md\n\\#lit\n[a-c]x.cfg\n*.[!t]mp\n[]]q.z\nw[x-]y\n",
     "app/" + IGNORE_FILE: "*.cache\n!x.log\n/local.txt\nnested/**/deep.txt\n",
     "app/sub/" + IGNORE_FILE: "!*.cache\n",
 }
@@ -175,7 +193,8 @@ GIT_PATHS = {
     "docs/a.pdf": "", "docs/x/a.pdf": "", "sub/docs/a.pdf": "",
     "tmp/a": "", "deep/er/tmp/b": "", "cache/a": "", "cache/keep": "",
     "out/a": "", "out/b/c": "", "file1.dat": "", "file12.dat": "",
-    "alpha.md": "", "beta.md": "", "cat.md": "", "#lit": "",
+    "alpha.md": "", "beta.md": "", "cat.md": "", "#lit": "", "bx.cfg": "", "dx.cfg": "", "a.amp": "", "a.tmp": "",
+    "]q.z": "", "w-y": "", "wxy": "", "wzy": "",
     "app/a.cache": "", "app/x.log": "", "app/y.log": "", "app/local.txt": "",
     "app/z/local.txt": "", "app/nested/deep.txt": "", "app/nested/q/r/deep.txt": "",
     "app/sub/a.cache": "", "app/sub/b/a.cache": "", "Readme.txt": "",

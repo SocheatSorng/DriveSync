@@ -8,81 +8,158 @@ folder can be brought back. Case is ignored (Windows paths ignore case).
 
 The rules come from the files on this PC. Each file is read once per IgnoreRules (one per sync); call
 forget() when one changes during a sync. These rules add to the skip patterns in Settings.
+
+A .driveignore can arrive from Drive (another PC, or someone the folder is shared with), so matching
+never backtracks (no regex: a rule like *a*a*a*a*b took minutes on a long name), and each file is
+capped at MAX_RULES rules of up to MAX_LINE characters.
 """
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 
 IGNORE_FILE = ".driveignore"
-MAX_BYTES = 1024 * 1024          # a bigger file is surely not a list of rules: read only this much
+MAX_BYTES = 1024 * 1024          # read at most this much of a file
+MAX_RULES = 1000                 # rules used per file (the rest are left out, with a warning)
+MAX_LINE = 1024                  # longer lines are left out
 
 log = logging.getLogger("drive_sync")
 
-
-class _Rule:
-    __slots__ = ("regex", "negate", "dir_only")
-
-    def __init__(self, regex: re.Pattern, negate: bool, dir_only: bool):
-        self.regex, self.negate, self.dir_only = regex, negate, dir_only
+STAR, ANY, CLASS, LIT = "*", "?", "[", "="
 
 
-def _bracket(p: str, i: int) -> tuple[str, int] | None:
-    """Regex for the [...] starting at p[i], and the index after it; None = no closing ]."""
+def _parse_class(p: str, i: int):
+    """The [...] starting at p[i]: ((CLASS, negate, chars, ranges), index after it), or None."""
     j = i + 1
     negate = j < len(p) and p[j] in "!^"
     if negate:
         j += 1
-    if j < len(p) and p[j] == "]":
-        j += 1                       # a ] first is a literal ]
-    while j < len(p) and p[j] != "]":
-        j += 1
+    chars, ranges, first = set(), [], True
+    while j < len(p) and (p[j] != "]" or first):
+        first = False
+        c = p[j]
+        if c == "\\" and j + 1 < len(p):
+            j += 1
+            c = p[j]
+        if j + 2 < len(p) and p[j + 1] == "-" and p[j + 2] != "]":
+            hi = p[j + 2]
+            ranges.append((c, hi))
+            j += 3
+        else:
+            chars.add(c)
+            j += 1
     if j >= len(p):
         return None
-    body = p[i + 1 + negate:j].replace("\\", "\\\\").replace("[", "\\[")
-    if body.startswith("^"):
-        body = "\\" + body
-    return ("[^/" + body + "]" if negate else "(?!/)[" + body + "]"), j + 1
+    return (CLASS, negate, frozenset(chars), tuple(ranges)), j + 1
 
 
-def _translate(p: str) -> str:
-    """Regex (for fullmatch) for one pattern, already without its !, trailing / and leading /."""
-    out, i, n = [], 0, len(p)
-    while i < n:
-        c = p[i]
+def _parse_segment(s: str) -> tuple:
+    """Tokens for one name's pattern (no "/" in it)."""
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
         if c == "*":
-            j = i
-            while j < n and p[j] == "*":
-                j += 1
-            if j - i >= 2 and (i == 0 or p[i - 1] == "/") and (j == n or p[j] == "/"):
-                if j == n:
-                    out.append(".*")                 # "x/**": everything inside x
-                else:
-                    out.append("(?:.*/)?")           # "**/x", "a/**/x": any folders, or none
-                    j += 1
-            else:
-                out.append("[^/]*")
-            i = j
-        elif c == "?":
-            out.append("[^/]")
-            i += 1
-        elif c == "[" and (b := _bracket(p, i)):
+            while i < len(s) and s[i] == "*":
+                i += 1
+            out.append((STAR,))
+            continue
+        if c == "?":
+            out.append((ANY,))
+        elif c == "[" and (b := _parse_class(s, i)):
             out.append(b[0])
             i = b[1]
-        elif c == "\\" and i + 1 < n:
-            out.append(re.escape(p[i + 1]))
-            i += 2
-        else:
-            out.append(re.escape(c))
+            continue
+        elif c == "\\" and i + 1 < len(s):
             i += 1
-    return "".join(out)
+            out.append((LIT, s[i].casefold()))
+        else:
+            out.append((LIT, c.casefold()))
+        i += 1
+    return tuple(out)
 
 
-def parse(text: str) -> list[_Rule]:
-    rules = []
+def _one(tok: tuple, ch: str) -> bool:
+    """Does one non-star token match one character?"""
+    kind = tok[0]
+    if kind == LIT:
+        return tok[1] == ch.casefold()
+    if kind == ANY:
+        return True
+    _, negate, chars, ranges = tok
+    hit = False
+    for c in {ch, ch.lower(), ch.upper()}:
+        if c in chars or any(lo <= c <= hi for lo, hi in ranges):
+            hit = True
+            break
+    return hit != negate
+
+
+def _match_segment(toks: tuple, name: str) -> bool:
+    """Wildcard match of one name, in O(len(toks) * len(name)) at worst (no exponential backtracking:
+    on a mismatch only the most recent * is moved on)."""
+    t = n = 0
+    star_t, star_n = -1, 0
+    while n < len(name):
+        if t < len(toks) and toks[t][0] != STAR and _one(toks[t], name[n]):
+            t += 1
+            n += 1
+        elif t < len(toks) and toks[t][0] == STAR:
+            star_t, star_n = t, n
+            t += 1
+        elif star_t >= 0:
+            star_n += 1
+            t, n = star_t + 1, star_n
+        else:
+            return False
+    while t < len(toks) and toks[t][0] == STAR:
+        t += 1
+    return t == len(toks)
+
+
+DSTAR = None    # a whole "**" segment: any number of folders
+
+
+class _Rule:
+    __slots__ = ("segs", "negate", "dir_only")
+
+    def __init__(self, segs: tuple, negate: bool, dir_only: bool):
+        self.segs, self.negate, self.dir_only = segs, negate, dir_only
+
+    def matches(self, parts: list[str]) -> bool:
+        """Do these path parts (relative to the rule's folder) match? Dynamic programming over
+        (pattern segment, path part), so ** segments cost at most len(segs) * len(parts) steps."""
+        segs, np = self.segs, len(parts)
+        # ok[j] = the segments matched so far can end right before parts[j]
+        ok = [True] + [False] * np
+        for k, seg in enumerate(segs):
+            new = [False] * (np + 1)
+            if seg is DSTAR:
+                trailing = k == len(segs) - 1 and k > 0      # "x/**": at least one name inside x
+                seen = False
+                for j in range(np + 1):
+                    if trailing:
+                        new[j] = seen                        # some ok[i] with i < j
+                    else:
+                        seen = seen or ok[j]
+                        new[j] = seen                        # zero or more names
+                    seen = seen or ok[j]
+            else:
+                for j in range(np):
+                    if ok[j] and _match_segment(seg, parts[j]):
+                        new[j + 1] = True
+            ok = new
+            if not any(ok):
+                return False
+        return ok[np]
+
+
+def parse(text: str, where: str = IGNORE_FILE) -> list[_Rule]:
+    rules, dropped = [], 0
     for line in text.lstrip("﻿").splitlines():
         if not line or line.startswith("#"):
+            continue
+        if len(line) > MAX_LINE or len(rules) >= MAX_RULES:
+            dropped += 1
             continue
         while line.endswith(" ") and not line.endswith("\\ "):
             line = line[:-1]
@@ -95,13 +172,16 @@ def parse(text: str) -> list[_Rule]:
         if not line:
             continue
         anchored = "/" in line
-        regex = _translate(line.lstrip("/") if anchored else line)
+        segs = [DSTAR if s and set(s) == {"*"} and len(s) >= 2 else _parse_segment(s)
+                for s in line.lstrip("/").split("/") if s]
         if not anchored:
-            regex = "(?:.*/)?" + regex                # a bare name matches at any depth
-        try:
-            rules.append(_Rule(re.compile(regex, re.IGNORECASE | re.DOTALL), negate, dir_only))
-        except re.error as e:
-            log.warning("Skipping a %s line that can't be used (%r): %s", IGNORE_FILE, line, e)
+            segs.insert(0, DSTAR)                     # a bare name matches at any depth
+        # Runs of ** are the same as one.
+        segs = [s for i, s in enumerate(segs) if not (s is DSTAR and i and segs[i - 1] is DSTAR)]
+        rules.append(_Rule(tuple(segs), negate, dir_only))
+    if dropped:
+        log.warning("%s: left out %d line(s) - at most %d rules of up to %d characters are used",
+                    where, dropped, MAX_RULES, MAX_LINE)
     return rules
 
 
@@ -136,7 +216,8 @@ class IgnoreRules:
             path = self.root / folder / IGNORE_FILE if folder else self.root / IGNORE_FILE
             try:
                 with open(path, "rb") as f:
-                    rules = parse(f.read(MAX_BYTES).decode("utf-8", errors="replace"))
+                    rules = parse(f.read(MAX_BYTES).decode("utf-8", errors="replace"),
+                                  f"{folder}/{IGNORE_FILE}" if folder else IGNORE_FILE)
             except OSError:
                 rules = []                            # none here (or a folder named .driveignore)
             self._files[key] = rules
@@ -146,9 +227,12 @@ class IgnoreRules:
         """Do the rules themselves skip this path (not looking at the folders it's in)?"""
         parts = rel.split("/")
         for depth in range(len(parts) - 1, -1, -1):  # the deepest file first
-            sub = "/".join(parts[depth:])
-            for rule in reversed(self._rules_in("/".join(parts[:depth]))):  # its last line first
-                if (not rule.dir_only or is_dir) and rule.regex.fullmatch(sub):
+            rules = self._rules_in("/".join(parts[:depth]))
+            if not rules:
+                continue
+            sub = parts[depth:]
+            for rule in reversed(rules):              # its last line first
+                if (not rule.dir_only or is_dir) and rule.matches(sub):
                     return not rule.negate
         return False
 
