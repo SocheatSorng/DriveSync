@@ -12,6 +12,7 @@ Drive stays there (as with any .driveignore rule).
 from __future__ import annotations
 
 import fnmatch
+import math
 import os
 import secrets
 import time
@@ -228,7 +229,8 @@ def add_request(box: Path, paths: list[str], now=time.time) -> None:
     """From a copy started by the right-click menu: leave the picked path(s) for the running app.
     Written under another name first, so the app never reads half a request."""
     box.mkdir(parents=True, exist_ok=True)
-    name = f"{now():.3f}-{os.getpid()}-{secrets.token_hex(4)}.req"
+    made = math.floor(now() * 1000) / 1000      # rounded down: never later than now (":.3f" rounds up)
+    name = f"{made:.3f}-{os.getpid()}-{secrets.token_hex(4)}.req"
     tmp = box / (name + ".tmp")
     tmp.write_text("\n".join(paths), encoding="utf-8")
     os.replace(tmp, box / name)

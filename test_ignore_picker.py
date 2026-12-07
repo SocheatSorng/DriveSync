@@ -176,6 +176,14 @@ class ReviewFixTests(Base):
         ip.add_request(box, [p], now=lambda: 1.0)
         self.assertEqual(ip.take_requests(box, now=lambda: 100.0), [p])
 
+    def test_a_request_is_never_dated_after_it_was_made(self):
+        # The name's time was rounded to the millisecond, so a request made at .0006 s looked like
+        # it came from .001 s - "still arriving" when read at once (failed CI on a fast runner).
+        box = Path(self.tmp.name) / "box"
+        for t in (1000.0006, 1000.0009, 1000.9996):
+            ip.add_request(box, ["D:\\a.txt"], now=lambda t=t: t)
+            self.assertEqual(ip.take_requests(box, quiet=0, now=lambda t=t: t), ["D:\\a.txt"], t)
+
     def test_future_or_stale_requests_never_block(self):
         box = Path(self.tmp.name) / "box"
         box.mkdir()
