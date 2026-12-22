@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import space
 
@@ -83,6 +84,31 @@ class DriveReportTests(unittest.TestCase):
         self.assertEqual(r.trash, 777)
         self.assertEqual(r.biggest_folders[0].path, "My Drive/EBC")
         self.assertEqual({i.key for i in r.safe()}, {"d2", "f2"})
+
+
+class DeleteOldVersionsTests(unittest.TestCase):
+    def deleted(self, revisions):
+        """Run delete_old_versions on a fake Drive file; returns (its answer, the deleted ids)."""
+        service = mock.MagicMock()
+        api = service.revisions.return_value
+        api.list.return_value.execute.return_value = {"revisions": revisions}
+        n = space.delete_old_versions(service, "f1")
+        self.assertIn("keepForever", api.list.call_args.kwargs["fields"])
+        return n, [c.kwargs["revisionId"] for c in api.delete.call_args_list]
+
+    def test_removes_old_versions_but_not_the_current_one(self):
+        self.assertEqual(self.deleted([{"id": "r1", "keepForever": False}, {"id": "r2"}, {"id": "r3"}]),
+                         (2, ["r1", "r2"]))
+
+    def test_versions_marked_keep_forever_stay(self):
+        self.assertEqual(self.deleted([{"id": "r1", "keepForever": True}, {"id": "r2", "keepForever": False},
+                                       {"id": "r3"}]), (1, ["r2"]))
+
+    def test_nothing_is_removed_when_every_old_version_is_kept_forever(self):
+        self.assertEqual(self.deleted([{"id": "r1", "keepForever": True}, {"id": "r2"}]), (0, []))
+
+    def test_a_pinned_current_version_does_not_protect_the_old_ones(self):
+        self.assertEqual(self.deleted([{"id": "r1"}, {"id": "r2", "keepForever": True}]), (1, ["r1"]))
 
 
 if __name__ == "__main__":

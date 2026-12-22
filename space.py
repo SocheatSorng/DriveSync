@@ -301,9 +301,11 @@ def scan_drive(service, email: str, progress=None, should_stop=None) -> Report:
 
 
 def delete_old_versions(service, file_id: str) -> int:
-    """Remove a Drive file's old versions for good (the current one stays). Returns how many."""
+    """Remove a Drive file's old versions for good. The current one stays, and so do versions marked
+    "Keep forever" in Drive. Returns how many were removed."""
     revs = service.revisions().list(fileId=file_id, fields="revisions(id, keepForever)").execute(num_retries=5)
-    old = revs.get("revisions", [])[:-1]   # the last one is the current version
+    old = [r for r in revs.get("revisions", [])[:-1]   # the last one is the current version
+           if not r.get("keepForever")]
     n = 0
     for r in old:
         service.revisions().delete(fileId=file_id, revisionId=r["id"]).execute(num_retries=5)

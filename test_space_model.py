@@ -177,6 +177,24 @@ class DeleteTests(unittest.TestCase):
         self.assertIn("1 couldn't be changed", st.status)
         self.assertFalse(st.busy)
 
+    def test_old_versions_marked_keep_forever(self):
+        st = self.st
+        a, b = Item("f1", "Doc.pdf", 1000), Item("f2", "Pinned.mov", 5000)
+        st.report = Report("drive", "a@example.com", old_versions=[a, b])
+        st.email, st.old_selected = "a@example.com", {"f1", "f2"}
+        items, q = m.old_question(st)
+        for text in (q, m.OLD_NOTE):       # said before anything is removed for good
+            self.assertIn("Keep forever", text)
+        self.assertIn("up to about", q)    # pinned versions go on using space
+        self.app.drive_for_browsing = mock.Mock(return_value=mock.Mock(s="service"))
+        with mock.patch.object(space, "delete_old_versions", side_effect=[2, 0]):
+            m.run_old(self.app, st, items)
+        self.assertEqual([i.key for i in st.report.old_versions], ["f2"])   # it still uses the space
+        self.assertEqual(st.old_selected, set())
+        self.assertIn("Removed old versions of 1 file(s), up to about 1000 B.", st.status)
+        self.assertIn("1 had none to remove", st.status)
+        self.assertNotIn("couldn't be changed", st.status)
+
 
 class OpenTargetTests(unittest.TestCase):
     def test_pc_and_drive(self):
