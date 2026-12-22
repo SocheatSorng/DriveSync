@@ -112,6 +112,12 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(p.current(), "Downloading notes.txt (2.0 KB)")
         self.assertEqual(human_size(5 * 1024 ** 3), "5.0 GB")
 
+    def test_rounding_never_shows_1024_of_a_unit(self):
+        # Close enough to the next unit that rounding alone would show "1024 B"/"1024.0 KB" -
+        # a size nothing should ever show, since that's exactly the next unit up.
+        self.assertEqual(human_size(1023.6), "1.0 KB")
+        self.assertEqual(human_size(1048550), "1.0 MB")
+
     def test_long_paths_are_shortened_from_the_left(self):
         p = Progress()
         p.transfer("upload", "a/" * 50 + "final.docx", 0)
