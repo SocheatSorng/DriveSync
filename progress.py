@@ -75,8 +75,9 @@ def count_files(root: str, excludes: list[str], skip_dirs=()) -> tuple[int, int]
 
 def human_size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        decimals = 0 if unit == "B" else 1
+        if unit == "GB" or round(n, decimals) < 1024:   # rounding mustn't show "1024" of a unit
+            return f"{n:.{decimals}f} {unit}"
         n /= 1024
     return f"{n:.1f} GB"
 
