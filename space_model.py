@@ -28,7 +28,8 @@ SAFE_NOTE = ("Junk files (Mac leftovers, thumbnails, unfinished downloads) and e
              "One copy of each duplicate is always kept.")
 DUP_NOTE = "Files with exactly the same content. The oldest copy is marked Keep."
 OLD_NOTE = ("Google Drive keeps earlier versions of files you changed, and they use your storage. Removing them "
-            "keeps the current version. This can't be undone (Google doesn't put old versions in the trash).")
+            "keeps the current version and any marked \"Keep forever\" in Drive. This can't be undone (Google "
+            "doesn't put old versions in the trash).")
 DRIVE_TRASH_URL = "https://drive.google.com/drive/trash"
 
 
@@ -292,8 +293,9 @@ def run_delete(app, st: SpaceState, keys: set[str]) -> None:
 def old_question(st: SpaceState) -> tuple[list[space.Item], str]:
     items = [it for it in st.report.old_versions if it.key in st.old_selected]
     size = sum(it.size for it in items)
-    return items, (f"Remove the old versions of {len(items)} file(s)? This frees about {human_size(size)}.\n\n"
-                   "The current version of each file stays. Old versions can't be restored afterwards.")
+    return items, (f"Remove the old versions of {len(items)} file(s)? This frees up to about {human_size(size)}.\n\n"
+                   "The current version of each file stays, and so do versions marked \"Keep forever\" in Drive. "
+                   "Old versions can't be restored afterwards.")
 
 
 def start_old(st: SpaceState) -> None:
@@ -303,13 +305,13 @@ def start_old(st: SpaceState) -> None:
 def run_old(app, st: SpaceState, items: list[space.Item]) -> None:
     """Background thread: remove old versions of these Drive files (the current version stays)."""
     r = st.report
-    done, failed = [], 0
+    done, none, failed = [], [], 0   # none: every old version is marked "Keep forever"
     try:
         drive = app.drive_for_browsing(st.email)
         for it in items:
             try:
                 n = space.delete_old_versions(drive.s, it.key)
-                done.append(it)
+                (done if n else none).append(it)
                 space.log.info("Space: removed %d old version(s) of %s", n, it.path)
             except Exception as e:  # noqa: BLE001
                 space.log.warning("Couldn't remove old versions of %s: %s", it.path, e)
@@ -319,8 +321,9 @@ def run_old(app, st: SpaceState, items: list[space.Item]) -> None:
         space.log.error("Removing old versions failed: %s", e)
     ids = {it.key for it in done}
     r.old_versions = [it for it in r.old_versions if it.key not in ids]
-    st.old_selected -= ids
-    st.status = (f"Removed old versions of {len(done)} file(s), about {human_size(sum(i.size for i in done))}."
+    st.old_selected -= ids | {it.key for it in none}
+    st.status = (f"Removed old versions of {len(done)} file(s), up to about {human_size(sum(i.size for i in done))}."
+                 + (f" {len(none)} had none to remove (versions marked \"Keep forever\" stay)." if none else "")
                  + (f" {failed} couldn't be changed." if failed else ""))
     st.busy = False
     app.ui.put(("space",))
