@@ -61,6 +61,21 @@ class PcScanTests(unittest.TestCase):
         self.assertEqual(r.duplicates, [])
 
 
+class DriveTimeTests(unittest.TestCase):
+    def test_converts_the_utc_instant_regardless_of_the_hosts_timezone(self):
+        """modifiedTime is UTC; the result must be that same instant everywhere, including on a
+        host whose local timezone is in daylight saving on that date (not just its standard offset)."""
+        import calendar
+        self.assertEqual(space._drive_time("2026-07-15T12:00:00.000Z"),
+                         calendar.timegm((2026, 7, 15, 12, 0, 0, 0, 0, 0)))
+        self.assertEqual(space._drive_time("2026-01-15T12:00:00.000Z"),
+                         calendar.timegm((2026, 1, 15, 12, 0, 0, 0, 0, 0)))
+
+    def test_bad_or_missing_time_is_zero(self):
+        self.assertEqual(space._drive_time(None), 0.0)
+        self.assertEqual(space._drive_time("not a time"), 0.0)
+
+
 class DriveReportTests(unittest.TestCase):
     def test_drive_report(self):
         def f(i, name, parent, size, md5=None, used=None, mime="audio/wav"):
