@@ -232,6 +232,23 @@ class TwoWayTests(unittest.TestCase):
         self.assertEqual(local_tree(self.pc), self.drive.tree())     # both copies on both sides
         self.assertEqual(self.sync(), [])                           # and it settles
 
+    def test_two_conflicts_in_the_same_minute_keep_both_pc_copies(self):
+        # The conflict file name only has minute precision, so two conflicts on the same file within
+        # one minute must not collide: that would silently overwrite the first PC copy.
+        self.start()
+        with mock.patch.object(twoway.time, "strftime", return_value="2024-01-01 1200"):
+            self.write("notes.txt", "pc version 1")
+            self.drive.web_edit("notes.txt", "drive version 1")
+            self.sync()
+            kept = {v for k, v in local_tree(self.pc).items() if "conflict" in k}
+            self.assertEqual(kept, {"pc version 1"})
+
+            self.write("notes.txt", "pc version 2")
+            self.drive.web_edit("notes.txt", "drive version 2")
+            self.sync()
+            kept = {v for k, v in local_tree(self.pc).items() if "conflict" in k}
+            self.assertEqual(kept, {"pc version 1", "pc version 2"})   # neither PC copy is lost
+
     # -- deletions ------------------------------------------------------------
     def test_file_deleted_on_drive_goes_to_recycle_bin(self):
         self.start()
