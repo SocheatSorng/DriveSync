@@ -1082,6 +1082,10 @@ class TwoWaySyncer(StorageFullMixin):
         """Edited on both sides: Drive's version keeps the name, the PC version is kept beside it."""
         stamp = time.strftime("%Y-%m-%d %H%M")
         keep = path.with_name(f"{path.stem} (conflict {stamp} PC){path.suffix}")
+        n = 2
+        while keep.exists():   # an earlier conflict this same minute: don't overwrite it
+            keep = path.with_name(f"{path.stem} (conflict {stamp} PC {n}){path.suffix}")
+            n += 1
         os.replace(path, keep)
         try:
             self._xfer("download", rel, int(R.get("size") or 0),
