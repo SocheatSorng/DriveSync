@@ -6,6 +6,7 @@ old versions on Drive, which Google can only remove for good (the window asks fi
 """
 from __future__ import annotations
 
+import calendar
 import fnmatch
 import hashlib
 import logging
@@ -203,10 +204,12 @@ DRIVE_FIELDS = "nextPageToken, files(id, name, mimeType, size, quotaBytesUsed, m
 
 
 def _drive_time(s: str | None) -> float:
+    """modifiedTime is UTC; timegm (not mktime - that assumes local time, wrong by an hour
+    whenever the host's timezone is in daylight saving on that date) gives its real epoch time."""
     if not s:
         return 0.0
     try:
-        return time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+        return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
     except ValueError:
         return 0.0
 
